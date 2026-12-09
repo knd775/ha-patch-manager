@@ -1,17 +1,42 @@
 """Shared helpers for building config directories and release archives in tests."""
 
-from __future__ import annotations
-
 import io
 import json
 from pathlib import Path
 import shutil
 import tarfile
 
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers.issue_registry import IssueEntry
+from homeassistant.util.json import JsonValueType
+
 FIXTURES = Path(__file__).parent / "fixtures" / "localthings"
 OWNER_UUID_DIFF = FIXTURES / "0001-owner-uuid.diff"
 CONFIG_FLOW = "custom_components/localthings/config_flow.py"
 MANIFEST = "custom_components/localthings/manifest.json"
+
+
+def state_of(hass: HomeAssistant, entity_id: str) -> State:
+    state = hass.states.get(entity_id)
+    assert state is not None, f"{entity_id} has no state"
+    return state
+
+
+def placeholders(issue: IssueEntry) -> dict[str, str]:
+    assert issue.translation_placeholders is not None
+    return issue.translation_placeholders
+
+
+def dig(value: JsonValueType, *keys: str | int) -> JsonValueType:
+    """Walk a JSON response, failing the test if a step isn't there."""
+    for key in keys:
+        if isinstance(key, int):
+            assert isinstance(value, list), value
+            value = value[key]
+        else:
+            assert isinstance(value, dict), value
+            value = value[key]
+    return value
 
 
 def install_localthings(config_dir: Path, tag: str = "v0.41.0", version: str | None = None) -> None:

@@ -137,6 +137,7 @@ status. Diff contents are never included.
 uv sync
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+uv run mypy
 ```
 
 `tests/fixtures/localthings/` vendors `config_flow.py` and `manifest.json` from

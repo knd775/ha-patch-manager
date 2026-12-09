@@ -1,7 +1,5 @@
 """Tests for loading, evaluating, applying and reverting patch sets on disk."""
 
-from __future__ import annotations
-
 import difflib
 import hashlib
 import json

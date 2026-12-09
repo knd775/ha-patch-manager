@@ -6,8 +6,10 @@ requires-python = ">=3.14.2"
 
 [dependency-groups]
 dev = [
+    "mypy",
     "pytest-homeassistant-custom-component==0.13.375",
     "ruff",
+    "types-PyYAML",
 ]
 
 [tool.uv]
@@ -17,6 +19,23 @@ package = false
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["custom_components", "tests"]
+exclude = ["tests/fixtures/"]
+# custom_components is a namespace package with no __init__.py, as Home Assistant expects.
+explicit_package_bases = true
+# Matches Home Assistant core: integrations are checked strictly, but pytest's own
+# decorators are untyped.
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+module = "pytest_homeassistant_custom_component.*"
+ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py314"

@@ -1,23 +1,29 @@
 """Runs patch sets inside Home Assistant: triggers, status, repairs, restarts."""
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 import logging
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_LOGBOOK_ENTRY
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -26,6 +32,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
+from homeassistant.util.json import JsonObjectType
 
 from . import patchset
 from .const import (
@@ -116,12 +123,38 @@ class SetStatus:
         return self.state
 
 
+class _StoredData(TypedDict):
+    auto_restart: dict[str, str]
+    reverted: dict[str, str | None]
+
+
 @dataclass
 class _Stored:
     # set name -> fingerprint of the apply that last triggered an automatic restart
     auto_restart: dict[str, str] = field(default_factory=dict)
     # set name -> target version it was reverted on; automatic applies skip it until then
     reverted: dict[str, str | None] = field(default_factory=dict)
+
+    @classmethod
+    def from_storage(cls, data: Mapping[str, object]) -> _Stored:
+        """Keep only well-formed entries; the file is plain JSON anyone could have edited."""
+        auto_restart = data.get("auto_restart")
+        reverted = data.get("reverted")
+        return cls(
+            auto_restart={
+                k: v
+                for k, v in (auto_restart.items() if isinstance(auto_restart, dict) else [])
+                if isinstance(k, str) and isinstance(v, str)
+            },
+            reverted={
+                k: v
+                for k, v in (reverted.items() if isinstance(reverted, dict) else [])
+                if isinstance(k, str) and (v is None or isinstance(v, str))
+            },
+        )
+
+    def to_storage(self) -> _StoredData:
+        return {"auto_restart": dict(self.auto_restart), "reverted": dict(self.reverted)}
 
 
 class PatchManager:
@@ -135,19 +168,16 @@ class PatchManager:
         self.status: dict[str, SetStatus] = {}
         self._boot: _Boot = hass.data.setdefault(BOOT_KEY, _Boot())
         self._lock = asyncio.Lock()
-        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._store: Store[_StoredData] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._stored = _Stored()
         self._dirty = False
         # update entity id -> names of the sets that target it
         self._watched: dict[str, list[str]] = {}
-        self._unsub_tracking: Any = None
+        self._unsub_tracking: CALLBACK_TYPE | None = None
 
     async def async_setup(self) -> None:
         if data := await self._store.async_load():
-            self._stored = _Stored(
-                auto_restart=dict(data.get("auto_restart", {})),
-                reverted=dict(data.get("reverted", {})),
-            )
+            self._stored = _Stored.from_storage(data)
         if not self._boot.issues_cleared:
             # Issues from the previous boot are stale; this boot's are raised as sets run.
             self._boot.issues_cleared = True
@@ -176,7 +206,7 @@ class PatchManager:
         # If the Marketplace loads later (a setup retry, a reload), look again then.
         for entry in self.hass.config_entries.async_entries(MARKETPLACE_DOMAIN):
             unsub = entry.async_on_state_change(self._on_marketplace_state_change)
-            self.entry.async_on_unload(lambda unsub=unsub: _quietly(unsub))
+            self.entry.async_on_unload(partial(_quietly, unsub))
 
     @callback
     def _on_marketplace_state_change(self) -> None:
@@ -187,10 +217,10 @@ class PatchManager:
         # Background tasks belong to the config entry, which cancels them on unload.
         self._detach_update_entities()
 
-    async def async_check(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+    async def async_check(self, names: Iterable[str] | None) -> JsonObjectType:
         return await self._async_run(names, write=False)
 
-    async def async_apply(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+    async def async_apply(self, names: Iterable[str] | None) -> JsonObjectType:
         """Apply on request, which also lifts any hold left by a revert."""
         return await self._async_run(names, write=True, lift_hold=True)
 
@@ -200,9 +230,9 @@ class PatchManager:
         self._attach_update_entities()
         await self._async_run(None, write=False)
 
-    async def async_revert(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+    async def async_revert(self, names: Iterable[str] | None) -> JsonObjectType:
         """Restore backups. Without names, sets that have nothing to revert are skipped."""
-        errors = []
+        errors: list[str] = []
         async with self._lock:
             selected = self._select(names)
             if missing := [n for n in selected if n not in self.sets]:
@@ -255,7 +285,7 @@ class PatchManager:
 
     async def _async_run(
         self, names: Iterable[str] | None, *, write: bool, lift_hold: bool = False
-    ) -> dict[str, dict[str, Any]]:
+    ) -> JsonObjectType:
         async with self._lock:
             # A reload may have removed sets while a background trigger was waiting.
             selected = [n for n in self._select(names) if n in self.sets]
@@ -276,7 +306,7 @@ class PatchManager:
         restart = self._plan_restarts(wrote, allow_auto_restart)
         if self._dirty:
             # Saved before restarting, so the loop guard survives the restart.
-            await self._store.async_save(asdict(self._stored))
+            await self._store.async_save(self._stored.to_storage())
             self._dirty = False
         for name in selected:
             self._publish(name)
@@ -461,9 +491,10 @@ class PatchManager:
             repositories = getattr(getattr(marketplace, "repositories", None), "list_all", None)
             for repository in repositories or []:
                 data = getattr(repository, "data", None)
-                if getattr(data, "domain", None) == target and getattr(data, "id", None):
+                repository_id = getattr(data, "id", None)
+                if getattr(data, "domain", None) == target and repository_id:
                     return er.async_get(self.hass).async_get_entity_id(
-                        "update", MARKETPLACE_DOMAIN, str(data.id)
+                        "update", MARKETPLACE_DOMAIN, str(repository_id)
                     )
         return None
 
@@ -605,7 +636,7 @@ class PatchManager:
                     raise PatchSetError(f"release archive larger than {PREFLIGHT_MAX_BYTES} bytes")
             return data
 
-    def describe(self, name: str) -> dict[str, Any]:
+    def describe(self, name: str) -> JsonObjectType:
         """One view of a set, shared by the sensor, service responses and diagnostics."""
         ps = self.sets[name]
         status = self.status[name]
@@ -620,7 +651,7 @@ class PatchManager:
             "diffs": [diff.name for diff in ps.diffs],
             "target_version": status.target_version,
             "message": status.message,
-            "failure": status.failure.as_dict() if status.failure else None,
+            "failure": _failure_json(status.failure),
             "last_run": status.last_run.isoformat() if status.last_run else None,
             "last_action": status.last_action,
             "restart_required": name in self._boot.restarts,
@@ -630,7 +661,7 @@ class PatchManager:
                     "version": preflight.version,
                     "result": preflight.result,
                     "message": preflight.message,
-                    "failure": preflight.failure.as_dict() if preflight.failure else None,
+                    "failure": _failure_json(preflight.failure),
                 }
                 if preflight
                 else None
@@ -696,6 +727,18 @@ class PatchManager:
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
         self.entry.async_create_background_task(self.hass, coro, f"{DOMAIN} {name}")
+
+
+def _failure_json(failure: Failure | None) -> JsonObjectType | None:
+    if failure is None:
+        return None
+    return {
+        "diff": failure.diff,
+        "file": failure.file,
+        "hunk": failure.hunk,
+        "header": failure.header,
+        "reason": failure.reason,
+    }
 
 
 def _quietly(unsub: Callable[[], None]) -> None:

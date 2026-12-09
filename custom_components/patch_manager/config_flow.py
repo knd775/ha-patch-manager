@@ -1,7 +1,5 @@
 """Config flow for Patch Manager. There is nothing to configure: sets come from /config/patches."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult

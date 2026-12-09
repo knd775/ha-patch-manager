@@ -1,14 +1,11 @@
 """One enum sensor per patch set."""
 
-from __future__ import annotations
-
-from typing import Any
-
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util.json import JsonObjectType
 
 from . import PatchManagerConfigEntry
 from .const import SIGNAL_SETS_CHANGED, SIGNAL_STATUS_UPDATED, STATES
@@ -57,7 +54,7 @@ class PatchSetSensor(SensorEntity):
         return status.display_state if status else None
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> JsonObjectType:
         if self.set_name not in self._manager.sets:
             return {}
         attributes = self._manager.describe(self.set_name)

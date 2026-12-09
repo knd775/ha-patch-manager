@@ -1,7 +1,5 @@
 """Patch Manager: keep local diffs applied to integrations installed from the Marketplace."""
 
-from __future__ import annotations
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import (
@@ -15,7 +13,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
-import voluptuous as vol
+import probatio
 
 from .const import (
     ATTR_NAME,
@@ -31,7 +29,9 @@ PLATFORMS = [Platform.SENSOR]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-SERVICE_SCHEMA = vol.Schema({vol.Optional(ATTR_NAME): vol.All(cv.ensure_list, [cv.string])})
+SERVICE_SCHEMA = probatio.Schema(
+    {probatio.Optional(ATTR_NAME): probatio.All(cv.ensure_list, [cv.string])}
+)
 
 type PatchManagerConfigEntry = ConfigEntry[PatchManager]
 
@@ -97,4 +97,4 @@ def _register_services(hass: HomeAssistant) -> None:
             schema=SERVICE_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
         )
-    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, reload, schema=vol.Schema({}))
+    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, reload, schema=probatio.Schema({}))

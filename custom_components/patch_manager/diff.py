@@ -7,8 +7,6 @@ comparisons are exact, including the end-of-file newline. Context must match byt
 hunks may move (offset) but are never fuzzed.
 """
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import re

@@ -4,10 +4,8 @@ Everything here is synchronous and free of Home Assistant imports; the integrati
 in the executor.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import hashlib
 import io
 import json
@@ -22,7 +20,7 @@ from typing import Literal
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
-import voluptuous as vol
+import probatio
 import yaml
 
 from .diff import DiffError, FilePatch, HunkMismatch, apply_file_patch, parse_diff
@@ -44,21 +42,23 @@ def _specifier(value: object) -> SpecifierSet:
     try:
         return SpecifierSet(str(value))
     except InvalidSpecifier as err:
-        raise vol.Invalid(f"invalid version specifier: {value}") from err
+        raise probatio.Invalid(f"invalid version specifier: {value}") from err
 
 
-CONFIG_SCHEMA = vol.Schema(
+CONFIG_SCHEMA = probatio.Schema(
     {
-        vol.Required("target"): vol.All(str, vol.Match(_DOMAIN)),
-        vol.Required("versions"): _specifier,
-        vol.Optional("description", default=""): str,
-        vol.Optional("auto_restart", default=False): bool,
+        probatio.Required("target"): probatio.All(str, probatio.Match(_DOMAIN)),
+        probatio.Required("versions"): _specifier,
+        probatio.Optional("description", default=""): str,
+        probatio.Optional("auto_restart", default=False): bool,
         # Overrides for when the Marketplace update entity or GitHub repository can't be
         # discovered automatically.
-        vol.Optional("update_entity"): vol.All(str, vol.Match(r"^update\.[a-z0-9_]+$")),
-        vol.Optional("repository"): vol.All(str, vol.Match(_REPOSITORY)),
+        probatio.Optional("update_entity"): probatio.All(
+            str, probatio.Match(r"^update\.[a-z0-9_]+$")
+        ),
+        probatio.Optional("repository"): probatio.All(str, probatio.Match(_REPOSITORY)),
     },
-    extra=vol.PREVENT_EXTRA,
+    extra=probatio.PREVENT_EXTRA,
 )
 
 
@@ -127,7 +127,7 @@ def load_patch_set(folder: Path) -> PatchSet:
     try:
         raw = yaml.safe_load((folder / CONFIG_FILE).read_text(encoding="utf-8")) or {}
         conf = CONFIG_SCHEMA(raw)
-    except (OSError, yaml.YAMLError, vol.Invalid) as err:
+    except (OSError, yaml.YAMLError, probatio.Invalid) as err:
         return PatchSet(name, folder, None, error=f"{CONFIG_FILE}: {err}")
 
     config = PatchSetConfig(
@@ -268,9 +268,6 @@ class Failure:
         where = f"hunk #{self.hunk} `{self.header}`" if self.hunk else "file"
         return f"{self.diff}: {self.file}: {where}: {self.reason}"
 
-    def as_dict(self) -> dict[str, object]:
-        return asdict(self)
-
 
 @dataclass
 class Evaluation:
@@ -365,15 +362,15 @@ def apply(
     changed = evaluation.changed
     meta = _read_backup_meta(backup_dir)
 
-    if meta is not None and meta.get("target_version") == version:
+    if meta is not None and meta.target_version == version:
         # Same install: keep the oldest original of each file, add any new ones.
         staging = None
         _write_backup(
             backup_dir,
             workspace.target,
             version,
-            {p: evaluation.originals[p] for p in changed if p not in meta["files"]},
-            existing=meta["files"],
+            {p: evaluation.originals[p] for p in changed if p not in meta.existed},
+            existing=meta.existed,
         )
     else:
         # Set names can't start with a dot, so this can't be another set's backup folder.
@@ -405,15 +402,15 @@ def revert(workspace: Workspace, backup_dir: Path) -> tuple[list[str], str | Non
     if meta is None:
         raise PatchSetError("no backup to restore")
     version = workspace.manifest_version()
-    if meta.get("target_version") != version:
+    if meta.target_version != version:
         raise PatchSetError(
-            f"backup was taken on version {meta.get('target_version')}, "
+            f"backup was taken on version {meta.target_version}, "
             f"but {version} is installed now; refusing to restore"
         )
 
     restore: dict[str, str | None] = {}
-    for rel, info in meta["files"].items():
-        if info.get("existed"):
+    for rel, existed in meta.existed.items():
+        if existed:
             data = (backup_dir / BACKUP_FILES / rel).read_bytes()
             restore[rel] = data.decode(_ENCODING, _ERRORS)
         else:
@@ -451,8 +448,7 @@ class BackupInfo:
 
 def backup_info(config_dir: Path, backup_dir: Path) -> BackupInfo | None:
     meta = _read_backup_meta(backup_dir)
-    target = meta.get("target") if meta else None
-    if meta is None or not isinstance(target, str) or not _DOMAIN.match(target):
+    if meta is None or meta.target is None or not _DOMAIN.match(target := meta.target):
         return None
     try:
         installed = Workspace(config_dir, target).manifest_version()
@@ -460,20 +456,43 @@ def backup_info(config_dir: Path, backup_dir: Path) -> BackupInfo | None:
         installed = None
     return BackupInfo(
         target=target,
-        applied_at=int(meta.get("applied_at", 0)),
-        files=frozenset(meta["files"]),
-        restorable=installed is not None and installed == meta.get("target_version"),
+        applied_at=meta.applied_at,
+        files=frozenset(meta.existed),
+        restorable=installed is not None and installed == meta.target_version,
     )
 
 
-def _read_backup_meta(backup_dir: Path) -> dict | None:
+@dataclass(frozen=True)
+class _BackupMeta:
+    target: str | None
+    target_version: str | None
+    applied_at: int
+    # path -> whether the file existed before the set was applied
+    existed: dict[str, bool]
+
+
+def _read_backup_meta(backup_dir: Path) -> _BackupMeta | None:
+    """Parse meta.json, or None if it's missing or not in the expected shape."""
     try:
-        meta = json.loads((backup_dir / BACKUP_META).read_text(encoding="utf-8"))
+        raw = json.loads((backup_dir / BACKUP_META).read_text(encoding="utf-8"))
     except OSError, ValueError:
         return None
-    if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
+    if not isinstance(raw, dict) or not isinstance(files := raw.get("files"), dict):
         return None
-    return meta
+    existed: dict[str, bool] = {}
+    for rel, info in files.items():
+        if not isinstance(info, dict) or not isinstance(flag := info.get("existed"), bool):
+            return None
+        existed[str(rel)] = flag
+    target = raw.get("target")
+    version = raw.get("target_version")
+    applied_at = raw.get("applied_at")
+    return _BackupMeta(
+        target=target if isinstance(target, str) else None,
+        target_version=version if isinstance(version, str) else None,
+        applied_at=applied_at if isinstance(applied_at, int) else 0,
+        existed=existed,
+    )
 
 
 def _write_backup(
@@ -481,20 +500,20 @@ def _write_backup(
     target: str,
     version: str | None,
     originals: dict[str, str | None],
-    existing: dict[str, dict] | None = None,
+    existing: dict[str, bool] | None = None,
 ) -> None:
-    files = dict(existing or {})
+    existed = dict(existing or {})
     for rel, content in originals.items():
         # The relative path was already checked to be under custom_components/<target>/.
         if content is not None:
             _atomic_write(backup_dir / BACKUP_FILES / rel, content.encode(_ENCODING, _ERRORS))
-        files[rel] = {"existed": content is not None}
+        existed[rel] = content is not None
     # applied_at orders sets that patch the same files, so revert can undo the last first.
     meta = {
         "target": target,
         "target_version": version,
         "applied_at": time.time_ns(),
-        "files": files,
+        "files": {rel: {"existed": flag} for rel, flag in existed.items()},
     }
     _atomic_write(backup_dir / BACKUP_META, json.dumps(meta, indent=2).encode())
 
