@@ -393,7 +393,7 @@ class TestBackupsAndRevert:
         assert apply(config_dir, ps).state == "pending"
         meta = json.loads((config_dir / self.backup / "meta.json").read_text())
         assert meta["target_version"] == "0.42.0"
-        assert not (config_dir / ".storage/patch_manager/localthings.new").exists()
+        assert not (config_dir / ".storage/patch_manager/.staging-localthings").exists()
 
     def test_same_version_keeps_oldest_original(self, config_dir: Path) -> None:
         original = read(config_dir)

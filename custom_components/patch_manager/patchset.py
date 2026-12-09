@@ -371,7 +371,8 @@ def apply(
             existing=meta["files"],
         )
     else:
-        staging = backup_dir.with_name(f"{backup_dir.name}.new")
+        # Set names can't start with a dot, so this can't be another set's backup folder.
+        staging = backup_dir.with_name(f".staging-{backup_dir.name}")
         shutil.rmtree(staging, ignore_errors=True)
         _write_backup(staging, version, {p: evaluation.originals[p] for p in changed})
 

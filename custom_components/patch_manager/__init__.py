@@ -13,6 +13,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
@@ -86,12 +87,14 @@ def _register_services(hass: HomeAssistant) -> None:
         manager, _ = manager_and_names(call)
         await manager.async_reload()
 
+    # Admin only: these rewrite integration code and can restart Home Assistant.
     for name, handler in ((SERVICE_CHECK, check), (SERVICE_APPLY, apply), (SERVICE_REVERT, revert)):
-        hass.services.async_register(
+        async_register_admin_service(
+            hass,
             DOMAIN,
             name,
             handler,
             schema=SERVICE_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
         )
-    hass.services.async_register(DOMAIN, SERVICE_RELOAD, reload, schema=vol.Schema({}))
+    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, reload, schema=vol.Schema({}))
