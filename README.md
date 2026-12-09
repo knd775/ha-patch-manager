@@ -44,7 +44,8 @@ git diff > /config/patches/localthings/0001-owner-uuid.diff
 ```
 
 The paths must start with `custom_components/<target>/`. Patch Manager refuses renames, mode
-changes and binary diffs rather than half-applying them.
+changes and binary diffs rather than half-applying them. A diff may edit the target's
+`manifest.json`, but not its `version`: the version gate, backups and revert all depend on it.
 
 ## How applying works
 
@@ -104,14 +105,23 @@ restart loop. Every apply and revert adds a logbook entry.
 | --- | --- |
 | `patch_manager.check` | Dry run. Reports status and writes nothing. Returns per-set status as response data. |
 | `patch_manager.apply` | Applies pending sets. |
-| `patch_manager.revert` | Restores the backed-up originals. It refuses if the target was updated since the backup. |
+| `patch_manager.revert` | Restores the backed-up originals. See below for when it refuses. |
 | `patch_manager.reload` | Re-reads `/config/patches` and checks every set. It doesn't apply anything. |
 
 `check`, `apply` and `revert` take an optional `name` (one or more set folder names); without
-it they act on every set.
+it they act on every set. All four services are admin-only.
 
-A reverted set stays reverted across restarts, so startup and HACS-update triggers leave it
-alone. It comes back when you call `apply` or when the target's version changes.
+Revert rules:
+
+- Without `name`, sets with nothing to revert (never applied, or no backup) are skipped.
+  Naming such a set is an error.
+- Sets that wrote the same files are undone newest first. Reverting an older one alone is
+  refused while a newer one that touched the same files is still applied, because restoring
+  the older backup would drop the newer changes.
+- If the target was updated since a set was applied, there is nothing to restore and revert
+  refuses.
+- A reverted set stays reverted across restarts, so startup and HACS-update triggers leave it
+  alone. It comes back when you call `apply` or when the target's version changes.
 
 ## Diagnostics
 

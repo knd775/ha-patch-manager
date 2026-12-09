@@ -136,8 +136,6 @@ class PatchManager:
         self._watched: dict[str, list[str]] = {}
         self._unsub_tracking: Any = None
 
-    # Lifecycle
-
     async def async_setup(self) -> None:
         if data := await self._store.async_load():
             self._stored = _Stored(
@@ -173,8 +171,6 @@ class PatchManager:
     async def async_unload(self) -> None:
         # Background tasks belong to the config entry, which cancels them on unload.
         self._detach_update_entities()
-
-    # Operations
 
     async def async_check(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
         return await self._async_run(names, write=False)
@@ -285,8 +281,6 @@ class PatchManager:
                     if name in self.sets:
                         self._publish(name)
 
-    # Evaluating sets
-
     async def _async_load_sets(self) -> None:
         loaded = await self.hass.async_add_executor_job(patchset.load_patch_sets, self.patches_dir)
         new = {ps.name: ps for ps in loaded}
@@ -300,7 +294,7 @@ class PatchManager:
         async_dispatcher_send(self.hass, SIGNAL_SETS_CHANGED)
 
     async def _async_process_all(self, names: list[str], *, write: bool) -> list[str]:
-        """Process sets in order. Returns the names of the sets whose files were written."""
+        """Returns the names of the sets whose files were written."""
         return [name for name in names if await self._async_process(name, write=write)]
 
     async def _async_process(self, name: str, *, write: bool) -> bool:
@@ -380,8 +374,6 @@ class PatchManager:
         self._dirty = True
         return False
 
-    # Restarts
-
     def _plan_restarts(self, wrote: list[str], allow_auto: bool) -> bool:
         """Record which written sets need a restart. Returns True to restart now.
 
@@ -414,8 +406,6 @@ class PatchManager:
         if restart:
             boot.restart_requested = True
         return restart
-
-    # HACS update entities
 
     def _attach_update_entities(self) -> None:
         self._detach_update_entities()
@@ -596,8 +586,6 @@ class PatchManager:
                 if len(data) > PREFLIGHT_MAX_BYTES:
                     raise PatchSetError(f"release archive larger than {PREFLIGHT_MAX_BYTES} bytes")
             return data
-
-    # Status surface
 
     def describe(self, name: str) -> dict[str, Any]:
         """One view of a set, shared by the sensor, service responses and diagnostics."""
