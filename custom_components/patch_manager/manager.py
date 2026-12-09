@@ -194,22 +194,25 @@ class PatchManager:
         errors = []
         async with self._lock:
             selected = self._select(names)
-            order = list(self.sets)
-            backups = await self.hass.async_add_executor_job(
-                lambda: {n: patchset.has_backup(self.backup_root / n) for n in order}
-            )
+            if missing := [n for n in selected if n not in self.sets]:
+                errors.extend(f"{n}: no such patch set" for n in missing)
+                selected = [n for n in selected if n in self.sets]
+            backups = await self.hass.async_add_executor_job(self._read_backups)
             reverted: list[str] = []
-            # Later sets may have been applied on top of earlier ones, so undo them first.
-            for name in sorted(selected, key=order.index, reverse=True):
-                ps = self.sets[name]
-                if ps.config is None or not backups[name]:
+            # Undo the most recently applied first: its backup may contain earlier patches.
+            ordered = sorted(
+                selected, key=lambda n: b.applied_at if (b := backups.get(n)) else 0, reverse=True
+            )
+            for name in ordered:
+                backup = backups.get(name)
+                if backup is None or not backup.restorable:
                     if names is not None:
-                        errors.append(f"{name}: {ps.error or 'no backup to restore'}")
+                        errors.append(f"{name}: {self._why_not_revertible(name, backup)}")
                     continue
-                if blocker := self._revert_blocker(name, order, backups, reverted):
+                if blocker := _revert_blocker(name, backups, reverted):
                     errors.append(f"{name}: revert {blocker} first; it changes the same files")
                     continue
-                workspace = Workspace(self.config_dir, ps.config.target)
+                workspace = Workspace(self.config_dir, backup.target)
                 try:
                     files, version = await self.hass.async_add_executor_job(
                         patchset.revert, workspace, self.backup_root / name
@@ -217,7 +220,7 @@ class PatchManager:
                 except (PatchSetError, OSError) as err:
                     errors.append(f"{name}: {err}")
                     continue
-                self._logbook(name, f"reverted {len(files)} file(s) in {ps.config.target}")
+                self._logbook(name, f"reverted {len(files)} file(s) in {backup.target}")
                 self._stored.reverted[name] = version
                 self._dirty = True
                 reverted.append(name)
@@ -229,18 +232,15 @@ class PatchManager:
             raise HomeAssistantError("; ".join(errors))
         return {name: self.describe(name) for name in selected}
 
-    def _revert_blocker(
-        self, name: str, order: list[str], backups: dict[str, bool], reverted: list[str]
-    ) -> str | None:
-        """A later set, still applied, that touches the same files.
+    def _read_backups(self) -> dict[str, patchset.BackupInfo]:
+        """Backups of every known set, keyed by set name. Runs in the executor."""
+        infos = {n: patchset.backup_info(self.config_dir, self.backup_root / n) for n in self.sets}
+        return {name: info for name, info in infos.items() if info is not None}
 
-        Its changes aren't in this set's backup, so restoring the backup would drop them.
-        """
-        paths = _paths(self.sets[name])
-        for other in order[order.index(name) + 1 :]:
-            if backups[other] and other not in reverted and paths & _paths(self.sets[other]):
-                return other
-        return None
+    def _why_not_revertible(self, name: str, backup: patchset.BackupInfo | None) -> str:
+        if backup is not None:
+            return "the target was updated since this set was applied; nothing to restore"
+        return self.sets[name].error or "no backup to restore"
 
     async def _async_run(
         self, names: Iterable[str] | None, *, write: bool, lift_hold: bool = False
@@ -651,7 +651,7 @@ class PatchManager:
         status = self.status.get(name)
         if ps is not None and status is not None:
             target = ps.config.target if ps.config else "?"
-            version = status.target_version or "(not installed)"
+            version = status.target_version or "unknown"
             base = {"name": name, "target": target, "version": version}
             if status.state == STATE_FAILED:
                 detail = status.failure.describe() if status.failure else str(status.message)
@@ -701,8 +701,25 @@ def _target_loaded(target: str) -> bool:
     return any(m == prefix or m.startswith(prefix + ".") for m in list(sys.modules))
 
 
-def _paths(ps: PatchSet) -> set[str]:
-    return {path for diff in ps.diffs for path in diff.paths}
+def _revert_blocker(
+    name: str, backups: dict[str, patchset.BackupInfo], reverted: list[str]
+) -> str | None:
+    """A set applied after this one, still in place, that wrote some of the same files.
+
+    Its changes aren't in this set's backup, so restoring the backup would drop them.
+    Overlap comes from what each backup recorded, not from the diffs as they are now.
+    """
+    mine = backups[name]
+    for other, backup in backups.items():
+        if (
+            other != name
+            and other not in reverted
+            and backup.restorable
+            and backup.applied_at > mine.applied_at
+            and backup.files & mine.files
+        ):
+            return other
+    return None
 
 
 def same_version(a: str | None, b: str | None) -> bool:

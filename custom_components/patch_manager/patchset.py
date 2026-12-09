@@ -17,6 +17,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 from typing import Literal
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -327,23 +328,26 @@ def evaluate(diffs: Iterable[DiffFile], read: Reader) -> Evaluation:
                 header = err.hunk.header if err.hunk else None
                 failure = Failure(diff_name, err.path, hunk, header, err.reason)
                 return Evaluation("failed", originals=dict(originals), failure=failure)
+        else:
+            # The installed version drives the version gate, backups and revert, so a
+            # diff mustn't move it.
+            if _is_manifest(patch.path) and manifest_version_from(
+                state[patch.path]
+            ) != manifest_version_from(originals[patch.path]):
+                failure = Failure(
+                    diff_name, patch.path, None, None, "diffs must not change the version"
+                )
+                return Evaluation("failed", originals=dict(originals), failure=failure)
 
     evaluation = Evaluation("pending", originals=dict(originals), results=state)
     if not evaluation.changed:
         evaluation.state = "applied"
-    for path, content in evaluation.changed.items():
-        parts = path.split("/")
-        # The installed version drives the version gate, backups and revert, so a diff
-        # mustn't move it.
-        if (
-            len(parts) == 3
-            and parts[2] == "manifest.json"
-            and (manifest_version_from(content) != manifest_version_from(originals[path]))
-        ):
-            diff_name = next(d for d, p in steps if p.path == path)
-            failure = Failure(diff_name, path, None, None, "diffs must not change the version")
-            return Evaluation("failed", originals=dict(originals), failure=failure)
     return evaluation
+
+
+def _is_manifest(path: str) -> bool:
+    parts = path.split("/")
+    return len(parts) == 3 and parts[2] == "manifest.json"
 
 
 def apply(
@@ -366,6 +370,7 @@ def apply(
         staging = None
         _write_backup(
             backup_dir,
+            workspace.target,
             version,
             {p: evaluation.originals[p] for p in changed if p not in meta["files"]},
             existing=meta["files"],
@@ -374,7 +379,9 @@ def apply(
         # Set names can't start with a dot, so this can't be another set's backup folder.
         staging = backup_dir.with_name(f".staging-{backup_dir.name}")
         shutil.rmtree(staging, ignore_errors=True)
-        _write_backup(staging, version, {p: evaluation.originals[p] for p in changed})
+        _write_backup(
+            staging, workspace.target, version, {p: evaluation.originals[p] for p in changed}
+        )
 
     try:
         _write_all(workspace, changed, evaluation.originals)
@@ -432,8 +439,31 @@ def _write_all(
         raise
 
 
-def has_backup(backup_dir: Path) -> bool:
-    return _read_backup_meta(backup_dir) is not None
+@dataclass(frozen=True)
+class BackupInfo:
+    target: str
+    applied_at: int
+    files: frozenset[str]
+    # False once the target has been updated: the backup no longer matches what's
+    # installed, and the patch it guards is no longer on disk either.
+    restorable: bool
+
+
+def backup_info(config_dir: Path, backup_dir: Path) -> BackupInfo | None:
+    meta = _read_backup_meta(backup_dir)
+    target = meta.get("target") if meta else None
+    if meta is None or not isinstance(target, str) or not _DOMAIN.match(target):
+        return None
+    try:
+        installed = Workspace(config_dir, target).manifest_version()
+    except (PathRefused, OSError):
+        installed = None
+    return BackupInfo(
+        target=target,
+        applied_at=int(meta.get("applied_at", 0)),
+        files=frozenset(meta["files"]),
+        restorable=installed is not None and installed == meta.get("target_version"),
+    )
 
 
 def _read_backup_meta(backup_dir: Path) -> dict | None:
@@ -448,6 +478,7 @@ def _read_backup_meta(backup_dir: Path) -> dict | None:
 
 def _write_backup(
     backup_dir: Path,
+    target: str,
     version: str | None,
     originals: dict[str, str | None],
     existing: dict[str, dict] | None = None,
@@ -458,7 +489,13 @@ def _write_backup(
         if content is not None:
             _atomic_write(backup_dir / BACKUP_FILES / rel, content.encode(_ENCODING, _ERRORS))
         files[rel] = {"existed": content is not None}
-    meta = {"target_version": version, "files": files}
+    # applied_at orders sets that patch the same files, so revert can undo the last first.
+    meta = {
+        "target": target,
+        "target_version": version,
+        "applied_at": time.time_ns(),
+        "files": files,
+    }
     _atomic_write(backup_dir / BACKUP_META, json.dumps(meta, indent=2).encode())
 
 

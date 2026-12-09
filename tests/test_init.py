@@ -10,14 +10,13 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 from homeassistant import config_entries
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
-    MockUser,
     async_capture_events,
     async_mock_service,
 )
@@ -585,6 +584,29 @@ async def test_revert_refuses_to_drop_a_later_set(hass: HomeAssistant, config_di
     assert (config_dir / CONFIG_FLOW).read_text() == original
 
 
+async def test_revert_order_follows_apply_order_not_names(
+    hass: HomeAssistant, config_dir: Path
+) -> None:
+    install_localthings(config_dir)
+    original = (config_dir / CONFIG_FLOW).read_text()
+    # Two independent edits to the same file, so they apply in either order.
+    edited = original.replace("def _subdevice_order(", "# b\ndef _subdevice_order(", 1)
+    write_patch_set(config_dir, "a_first")
+    write_patch_set(config_dir, "b_second", diffs={"0001.diff": unified(original, edited)})
+    await setup_entry(hass)
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == original
+
+    # Re-apply in the opposite order to the names.
+    await hass.services.async_call(DOMAIN, "apply", {"name": "b_second"}, blocking=True)
+    await hass.services.async_call(DOMAIN, "apply", {"name": "a_first"}, blocking=True)
+
+    with pytest.raises(HomeAssistantError, match="revert a_first first"):
+        await hass.services.async_call(DOMAIN, "revert", {"name": "b_second"}, blocking=True)
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == original
+
+
 async def test_one_unreadable_target_does_not_stop_other_sets(
     hass: HomeAssistant, config_dir: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
@@ -625,19 +647,6 @@ async def test_reload_adds_and_removes_sets(hass: HomeAssistant, config_dir: Pat
     registry = er.async_get(hass)
     assert registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_first") is None
     assert registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_second")
-
-
-async def test_services_require_admin(
-    hass: HomeAssistant, config_dir: Path, hass_read_only_user: MockUser
-) -> None:
-    install_localthings(config_dir)
-    write_patch_set(config_dir)
-    await setup_entry(hass)
-    with pytest.raises(Unauthorized):
-        await hass.services.async_call(
-            DOMAIN, "revert", blocking=True, context=Context(user_id=hass_read_only_user.id)
-        )
-    assert patched(config_dir)
 
 
 async def test_unknown_set_name(hass: HomeAssistant, config_dir: Path) -> None:

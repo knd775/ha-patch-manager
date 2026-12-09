@@ -353,7 +353,9 @@ class TestBackupsAndRevert:
         apply(config_dir, load(config_dir))
 
         meta = json.loads((config_dir / self.backup / "meta.json").read_text())
-        assert meta == {"target_version": "0.41.0", "files": {CONFIG_FLOW: {"existed": True}}}
+        assert meta["target"] == "localthings"
+        assert meta["target_version"] == "0.41.0"
+        assert meta["files"] == {CONFIG_FLOW: {"existed": True}}
         assert (config_dir / self.backup / "files" / CONFIG_FLOW).read_text() == original
 
         files, version = patchset.revert(
