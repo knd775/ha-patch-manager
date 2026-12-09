@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Coroutine, Iterable
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -15,26 +15,26 @@ from urllib.parse import quote
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import CoreState, Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.const import EVENT_LOGBOOK_ENTRY
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
-from packaging.version import InvalidVersion, Version
 
 from . import patchset
 from .const import (
     DOMAIN,
-    EVENT_LOGBOOK_ENTRY,
     ISSUE_FAILED,
     ISSUE_RESTART_LOOP,
     ISSUE_RESTART_REQUIRED,
     ISSUE_VERSION_MISMATCH,
     ISSUE_WILL_BREAK,
+    ISSUES,
     PATCHES_FOLDER,
     PREFLIGHT_MAX_BYTES,
     PREFLIGHT_TIMEOUT,
@@ -53,21 +53,33 @@ from .const import (
     UPDATE_POLL_INTERVAL,
     UPDATE_SETTLE_TIMEOUT,
 )
-from .patchset import Failure, PatchSet, PatchSetError, Workspace
+from .patchset import Failure, PatchSet, PatchSetError, Workspace, parse_version
 
 _LOGGER = logging.getLogger(__name__)
 
 # hass.data outlives a config entry reload but not a Home Assistant restart, which makes it
-# the right scope for "at most one automatic restart per boot".
+# the right scope for anything that should last exactly one boot.
 BOOT_KEY = f"{DOMAIN}_boot"
 
 _RELEASE_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/")
+
+# Values in _Boot.restarts. A "scheduled" set is covered by a restart already requested.
+_SCHEDULED = "scheduled"
+
+
+@dataclass
+class _Boot:
+    issues_cleared: bool = False
+    restart_requested: bool = False
+    # set name -> _SCHEDULED, ISSUE_RESTART_REQUIRED or ISSUE_RESTART_LOOP
+    restarts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
 class Preflight:
     version: str
     result: str
+    fingerprint: str
     message: str | None = None
     failure: Failure | None = None
 
@@ -80,38 +92,22 @@ class SetStatus:
     failure: Failure | None = None
     last_run: datetime | None = None
     last_action: str | None = None
-    restart_required: bool = False
-    restart_issue: str | None = None
     update_entity: str | None = None
     preflight: Preflight | None = None
 
     @property
+    def active_preflight(self) -> Preflight | None:
+        """The pre-flight result, until the version it tested is the one installed."""
+        if self.preflight and not same_version(self.preflight.version, self.target_version):
+            return self.preflight
+        return None
+
+    @property
     def display_state(self) -> str:
-        if self.preflight and self.preflight.result == PREFLIGHT_WILL_BREAK:
+        preflight = self.active_preflight
+        if preflight and preflight.result == PREFLIGHT_WILL_BREAK:
             return STATE_WILL_BREAK
         return self.state
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "state": self.display_state,
-            "target_version": self.target_version,
-            "message": self.message,
-            "failure": self.failure.as_dict() if self.failure else None,
-            "last_run": self.last_run.isoformat() if self.last_run else None,
-            "last_action": self.last_action,
-            "restart_required": self.restart_required,
-            "update_entity": self.update_entity,
-            "preflight": (
-                {
-                    "version": self.preflight.version,
-                    "result": self.preflight.result,
-                    "message": self.preflight.message,
-                    "failure": self.preflight.failure.as_dict() if self.preflight.failure else None,
-                }
-                if self.preflight
-                else None
-            ),
-        }
 
 
 @dataclass
@@ -131,13 +127,14 @@ class PatchManager:
         self.backup_root = self.config_dir / ".storage" / DOMAIN
         self.sets: dict[str, PatchSet] = {}
         self.status: dict[str, SetStatus] = {}
+        self._boot: _Boot = hass.data.setdefault(BOOT_KEY, _Boot())
         self._lock = asyncio.Lock()
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._stored = _Stored()
-        self._unsub_tracking: list[Any] = []
-        self._unsub_started: Any = None
-        self._unsub_restart: Any = None
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._dirty = False
+        # update entity id -> names of the sets that target it
+        self._watched: dict[str, list[str]] = {}
+        self._unsub_tracking: Any = None
 
     # Lifecycle
 
@@ -147,62 +144,58 @@ class PatchManager:
                 auto_restart=dict(data.get("auto_restart", {})),
                 reverted=dict(data.get("reverted", {})),
             )
-        # A boot happened since any of these were raised; they are recomputed below.
-        registry = ir.async_get(self.hass)
-        for domain, issue_id in list(registry.issues):
-            if domain == DOMAIN:
-                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
-
+        if not self._boot.issues_cleared:
+            # Issues from the previous boot are stale; this boot's are raised as sets run.
+            self._boot.issues_cleared = True
+            for domain, issue_id in list(ir.async_get(self.hass).issues):
+                if domain == DOMAIN:
+                    ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         await self._async_load_sets()
 
     async def async_start(self) -> None:
         """Apply pending sets and start watching for updates. Runs after sensors exist."""
-        await self.async_run(None, write=True, trigger="startup")
+        async with self._lock:
+            selected = list(self.sets)
+            wrote = await self._async_process_all(selected, write=True)
+            for name in selected:
+                # Applied and intact after a boot, so the restart loop guard can reset.
+                if name not in wrote and self.status[name].state == STATE_APPLIED:
+                    self._dirty |= self._stored.auto_restart.pop(name, None) is not None
+            await self._async_finish(selected, wrote)
 
         # HACS may set up after this integration, so its entities are looked up once
         # Home Assistant has started.
-        if self.hass.state is CoreState.running:
-            self._attach_update_entities()
-        else:
-            self._unsub_started = self.hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED, self._async_on_started
-            )
+        self.entry.async_on_unload(async_at_started(self.hass, self._async_on_started))
 
-    async def _async_on_started(self, _event: Event) -> None:
-        self._unsub_started = None
+    async def _async_on_started(self, _hass: HomeAssistant) -> None:
         self._attach_update_entities()
 
     async def async_unload(self) -> None:
-        for unsub in (self._unsub_started, self._unsub_restart):
-            if unsub:
-                unsub()
+        # Background tasks belong to the config entry, which cancels them on unload.
         self._detach_update_entities()
-        for task in self._tasks:
-            task.cancel()
 
     # Operations
+
+    async def async_check(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+        return await self._async_run(names, write=False)
+
+    async def async_apply(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+        """Apply on request, which also lifts any hold left by a revert."""
+        for name in self._select(names):
+            self._dirty |= self._stored.reverted.pop(name, None) is not None
+        return await self._async_run(names, write=True)
 
     async def async_reload(self) -> None:
         async with self._lock:
             await self._async_load_sets()
         self._attach_update_entities()
-        await self.async_run(None, write=False, trigger="reload")
+        await self._async_run(None, write=False)
 
-    async def async_run(
-        self, names: Iterable[str] | None, *, write: bool, trigger: str
-    ) -> dict[str, SetStatus]:
-        async with self._lock:
-            selected = list(names) if names is not None else list(self.sets)
-            wrote = [n for n in selected if await self._async_process(n, write, trigger)]
-            await self._async_handle_restarts(wrote)
-            for name in selected:
-                self._publish(name)
-            return {n: self.status[n] for n in selected}
-
-    async def async_revert(self, names: Iterable[str] | None) -> dict[str, SetStatus]:
+    async def async_revert(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
         errors = []
         async with self._lock:
-            selected = list(names) if names is not None else list(self.sets)
+            selected = self._select(names)
+            reverted = []
             for name in selected:
                 ps = self.sets[name]
                 if ps.config is None:
@@ -210,205 +203,206 @@ class PatchManager:
                     continue
                 workspace = Workspace(self.config_dir, ps.config.target)
                 try:
-                    files = await self.hass.async_add_executor_job(
+                    files, version = await self.hass.async_add_executor_job(
                         patchset.revert, workspace, self.backup_root / name
                     )
-                    version = await self.hass.async_add_executor_job(workspace.manifest_version)
                 except (PatchSetError, OSError) as err:
                     errors.append(f"{name}: {err}")
                     continue
                 self._logbook(name, f"reverted {len(files)} file(s) in {ps.config.target}")
                 self._stored.reverted[name] = version
-                status = self.status[name]
-                if self._target_loaded(ps.config.target):
-                    status.restart_required = True
-                    status.restart_issue = ISSUE_RESTART_REQUIRED
-                await self._async_process(name, False, "revert")
-                status.last_action = "revert"
-            await self._async_save()
-            for name in selected:
-                self._publish(name)
+                self._dirty = True
+                reverted.append(name)
+                await self._async_process(name, write=False)
+                self.status[name].last_action = "revert"
+            # Undoing a patch is a manual step, so it never restarts on its own.
+            await self._async_finish(selected, reverted, allow_auto_restart=False)
         if errors:
             raise HomeAssistantError("; ".join(errors))
-        return {n: self.status[n] for n in selected}
+        return {name: self.describe(name) for name in selected}
 
-    # Internals
+    async def _async_run(
+        self, names: Iterable[str] | None, *, write: bool
+    ) -> dict[str, dict[str, Any]]:
+        async with self._lock:
+            selected = self._select(names)
+            wrote = await self._async_process_all(selected, write=write)
+            await self._async_finish(selected, wrote)
+            return {name: self.describe(name) for name in selected}
+
+    def _select(self, names: Iterable[str] | None) -> list[str]:
+        return list(names) if names is not None else list(self.sets)
+
+    async def _async_finish(
+        self, selected: list[str], wrote: list[str], *, allow_auto_restart: bool = True
+    ) -> None:
+        """Common tail of every operation: restarts, persisted state, issues, sensors."""
+        restart = self._plan_restarts(wrote, allow_auto_restart)
+        if self._dirty:
+            # Saved before restarting, so the loop guard survives the restart.
+            await self._store.async_save(asdict(self._stored))
+            self._dirty = False
+        for name in selected:
+            self._publish(name)
+        if restart:
+            _LOGGER.warning("Restarting Home Assistant to load patched files")
+            self.entry.async_on_unload(async_at_started(self.hass, self._async_restart))
+
+    async def _async_restart(self, _hass: HomeAssistant) -> None:
+        await self.hass.services.async_call("homeassistant", "restart", blocking=False)
+
+    # Evaluating sets
 
     async def _async_load_sets(self) -> None:
         loaded = await self.hass.async_add_executor_job(patchset.load_patch_sets, self.patches_dir)
         new = {ps.name: ps for ps in loaded}
-        for name in set(self.sets) - set(new):
-            self.status.pop(name, None)
-            self._sync_issues(name, None)
+        removed = set(self.sets) - set(new)
         self.sets = new
+        for name in removed:
+            self.status.pop(name, None)
+            self._sync_issues(name)
         for name in new:
             self.status.setdefault(name, SetStatus())
         async_dispatcher_send(self.hass, SIGNAL_SETS_CHANGED)
 
-    async def _async_process(self, name: str, write: bool, trigger: str) -> bool:
-        """Check or apply one set and record its status. Returns True if files were written."""
-        ps = self.sets[name]
+    async def _async_process_all(self, names: list[str], *, write: bool) -> list[str]:
+        """Process sets in order. Returns the names of the sets whose files were written."""
+        return [name for name in names if await self._async_process(name, write=write)]
+
+    async def _async_process(self, name: str, *, write: bool) -> bool:
         status = self.status[name]
         status.last_run = dt_util.utcnow()
         status.last_action = "apply" if write else "check"
         status.failure = None
         status.message = None
-        wrote = False
+        return await self._async_evaluate(name, status, write)
 
+    async def _async_evaluate(self, name: str, status: SetStatus, write: bool) -> bool:
+        ps = self.sets[name]
         if ps.config is None or ps.error:
             status.state = STATE_FAILED
             status.message = ps.error
-            self._sync_issues(name, ps)
             return False
 
         config = ps.config
         workspace = Workspace(self.config_dir, config.target)
-        version = await self.hass.async_add_executor_job(
-            lambda: workspace.manifest_version() if workspace.exists() else None
-        )
+        version = await self.hass.async_add_executor_job(workspace.manifest_version)
         status.target_version = version
-        if status.preflight and _same_version(status.preflight.version, version):
-            status.preflight = None
-
         if version is None:
             status.state = STATE_FAILED
             status.message = f"custom_components/{config.target} is not installed"
-        elif not patchset.version_allowed(version, config.versions):
+            return False
+        if not patchset.version_allowed(version, config.versions):
             status.state = STATE_VERSION_MISMATCH
             status.message = f"{config.target} {version} is outside {config.versions}"
-        else:
-            if name in self._stored.reverted and self._stored.reverted[name] != version:
-                del self._stored.reverted[name]
-                await self._async_save()
-            held = trigger in ("startup", "update") and name in self._stored.reverted
-            if trigger == "service" and write and name in self._stored.reverted:
-                del self._stored.reverted[name]
-                await self._async_save()
-            try:
-                if write and not held:
-                    evaluation = await self.hass.async_add_executor_job(
-                        patchset.apply, workspace, ps.diffs, self.backup_root / name
-                    )
-                else:
-                    evaluation = await self.hass.async_add_executor_job(
-                        patchset.evaluate, ps.diffs, workspace.read
-                    )
-            except (PatchSetError, OSError) as err:
-                _LOGGER.error("Patch set %s: %s", name, err)
-                status.state = STATE_FAILED
-                status.message = str(err)
+            return False
+
+        held = self._held_by_revert(name, version)
+        write = write and not held
+        try:
+            if write:
+                evaluation = await self.hass.async_add_executor_job(
+                    patchset.apply, workspace, ps.diffs, self.backup_root / name, version
+                )
             else:
-                status.failure = evaluation.failure
-                if evaluation.state == "pending" and write and not held:
-                    wrote = True
-                    status.state = STATE_APPLIED
-                    self._logbook(
-                        name,
-                        f"applied {len(ps.diffs)} diff(s) to {config.target} {version}",
-                    )
-                    _LOGGER.info("Patch set %s applied to %s %s", name, config.target, version)
-                    status.restart_required = self._target_loaded(config.target)
-                else:
-                    status.state = evaluation.state
-                if held and evaluation.state == "pending":
-                    status.message = "reverted; call patch_manager.apply to re-apply"
-                if evaluation.failure:
-                    status.message = evaluation.failure.describe()
-                    _LOGGER.error("Patch set %s does not apply: %s", name, status.message)
-                # Applied and intact after a boot, so the restart loop guard can reset.
-                if (
-                    trigger == "startup"
-                    and evaluation.state == "applied"
-                    and self._stored.auto_restart.pop(name, None)
-                ):
-                    await self._async_save()
+                evaluation = await self.hass.async_add_executor_job(
+                    patchset.evaluate, ps.diffs, workspace.read
+                )
+        except (PatchSetError, OSError) as err:
+            _LOGGER.error("Patch set %s: %s", name, err)
+            status.state = STATE_FAILED
+            status.message = str(err)
+            return False
 
-        self._sync_issues(name, ps)
-        return wrote
+        status.failure = evaluation.failure
+        if evaluation.failure:
+            status.state = STATE_FAILED
+            status.message = evaluation.failure.describe()
+            _LOGGER.error("Patch set %s does not apply: %s", name, status.message)
+            return False
+        if evaluation.state == "pending" and write:
+            status.state = STATE_APPLIED
+            self._logbook(name, f"applied {len(ps.diffs)} diff(s) to {config.target} {version}")
+            _LOGGER.info("Patch set %s applied to %s %s", name, config.target, version)
+            return True
+        status.state = evaluation.state
+        if held and evaluation.state == "pending":
+            status.message = "reverted; call patch_manager.apply to re-apply"
+        return False
 
-    async def _async_handle_restarts(self, names: list[str]) -> None:
-        boot = self.hass.data.setdefault(BOOT_KEY, {"restarted": False})
+    def _held_by_revert(self, name: str, version: str) -> bool:
+        """A reverted set stays unapplied until it's applied on request or the target changes."""
+        if name not in self._stored.reverted:
+            return False
+        if self._stored.reverted[name] == version:
+            return True
+        del self._stored.reverted[name]
+        self._dirty = True
+        return False
+
+    # Restarts
+
+    def _plan_restarts(self, wrote: list[str], allow_auto: bool) -> bool:
+        """Record which written sets need a restart. Returns True to restart now.
+
+        At most one automatic restart per boot. A set that needs applying again right after
+        the restart it triggered (same diffs, same target version) is being undone on every
+        boot, so it gets a repair issue instead of another restart.
+        """
+        boot = self._boot
         restart = False
-        for name in names:
-            status = self.status[name]
-            config = self.sets[name].config
-            if not status.restart_required or config is None:
+        for name in wrote:
+            ps = self.sets[name]
+            assert ps.config is not None
+            if not _target_loaded(ps.config.target):
                 continue
-            fingerprint = f"{self.sets[name].fingerprint}:{status.target_version}"
-            if not config.auto_restart or boot["restarted"]:
-                status.restart_issue = ISSUE_RESTART_REQUIRED
+            fingerprint = f"{ps.fingerprint}:{self.status[name].target_version}"
+            if not (allow_auto and ps.config.auto_restart) or boot.restart_requested:
+                boot.restarts[name] = ISSUE_RESTART_REQUIRED
             elif self._stored.auto_restart.get(name) == fingerprint:
                 _LOGGER.error(
                     "Patch set %s was applied again after the restart it triggered; "
                     "not restarting a second time",
                     name,
                 )
-                status.restart_issue = ISSUE_RESTART_LOOP
+                boot.restarts[name] = ISSUE_RESTART_LOOP
             else:
                 self._stored.auto_restart[name] = fingerprint
-                status.restart_issue = None
+                self._dirty = True
+                boot.restarts[name] = _SCHEDULED
                 restart = True
-            self._sync_issues(name, self.sets[name])
-
-        if not restart:
-            return
-        boot["restarted"] = True
-        await self._async_save()
-        _LOGGER.warning("Restarting Home Assistant to load patched files")
-        if self.hass.state is CoreState.running:
-            self._spawn(self._async_restart(), "restart")
-        else:
-            self._unsub_restart = self.hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED, self._async_restart
-            )
-
-    async def _async_restart(self, _event: Event | None = None) -> None:
-        self._unsub_restart = None
-        await self.hass.services.async_call("homeassistant", "restart", blocking=False)
-
-    @staticmethod
-    def _target_loaded(target: str) -> bool:
-        """True if Python already imported the target, so patched files need a restart.
-
-        Checked after writing: an import that starts later reads the new files.
-        """
-        prefix = f"custom_components.{target}"
-        return any(m == prefix or m.startswith(prefix + ".") for m in list(sys.modules))
+        if restart:
+            boot.restart_requested = True
+        return restart
 
     # HACS update entities
 
     def _attach_update_entities(self) -> None:
         self._detach_update_entities()
-        by_entity: dict[str, list[str]] = {}
+        self._watched = {}
         for name, ps in self.sets.items():
             if ps.config is None:
                 continue
             entity_id = ps.config.update_entity or self._discover_update_entity(ps.config.target)
             self.status[name].update_entity = entity_id
             if entity_id:
-                by_entity.setdefault(entity_id, []).append(name)
+                self._watched.setdefault(entity_id, []).append(name)
             else:
                 _LOGGER.debug("No HACS update entity found for %s", ps.config.target)
             self._publish(name)
-        if not by_entity:
+        if not self._watched:
             return
-        self._unsub_tracking.append(
-            async_track_state_change_event(
-                self.hass, list(by_entity), self._handle_update_entity_event
-            )
+        self._unsub_tracking = async_track_state_change_event(
+            self.hass, list(self._watched), self._handle_update_entity_event
         )
-        for entity_id, names in by_entity.items():
-            if (state := self.hass.states.get(entity_id)) is None:
-                continue
-            installed = state.attributes.get("installed_version")
-            latest = state.attributes.get("latest_version")
-            if latest and installed and latest != installed:
-                for name in names:
-                    self._start_preflight(name, latest, state.attributes.get("release_url"))
+        for entity_id in self._watched:
+            if state := self.hass.states.get(entity_id):
+                self._on_update_state(entity_id, None, state)
 
     def _detach_update_entities(self) -> None:
-        while self._unsub_tracking:
-            self._unsub_tracking.pop()()
+        if self._unsub_tracking:
+            self._unsub_tracking()
+            self._unsub_tracking = None
 
     def _discover_update_entity(self, target: str) -> str | None:
         """Find HACS's update entity for an integration domain.
@@ -427,94 +421,120 @@ class PatchManager:
 
     @callback
     def _handle_update_entity_event(self, event: Event[EventStateChangedData]) -> None:
-        old, new = event.data["old_state"], event.data["new_state"]
-        if new is None:
-            return
-        entity_id = event.data["entity_id"]
-        new_installed = new.attributes.get("installed_version")
-        new_latest = new.attributes.get("latest_version")
+        if new := event.data["new_state"]:
+            self._on_update_state(event.data["entity_id"], event.data["old_state"], new)
+
+    @callback
+    def _on_update_state(self, entity_id: str, old: State | None, new: State) -> None:
+        names = self._watched.get(entity_id, [])
+        installed = new.attributes.get("installed_version")
+        latest = new.attributes.get("latest_version")
         old_installed = old.attributes.get("installed_version") if old else None
         old_latest = old.attributes.get("latest_version") if old else None
 
-        for name, status in self.status.items():
-            if status.update_entity != entity_id:
-                continue
-            if old_installed and new_installed and new_installed != old_installed:
-                self._spawn(self._async_after_update(name, new_installed), f"update {name}")
-            elif new_latest and new_latest != old_latest:
-                if new_latest == new_installed:
-                    status.preflight = None
-                    self._publish(name)
-                else:
-                    self._start_preflight(name, new_latest, new.attributes.get("release_url"))
+        if old_installed and installed and installed != old_installed:
+            self._spawn(self._async_after_update(names, installed), f"update {entity_id}")
+        elif latest and latest == installed:
+            for name in names:
+                self.status[name].preflight = None
+                self._publish(name)
+        elif latest and latest != old_latest:
+            release_url = new.attributes.get("release_url")
+            self._spawn(self._async_preflight(names, latest, release_url), f"preflight {latest}")
 
-    async def _async_after_update(self, name: str, installed: str) -> None:
+    async def _async_after_update(self, names: list[str], installed: str) -> None:
         """Wait for HACS's write to land (manifest matches), then check and apply."""
-        ps = self.sets.get(name)
-        if ps is None or ps.config is None:
+        names = [n for n in names if n in self.sets]
+        configs = [self.sets[n].config for n in names]
+        targets = {config.target for config in configs if config}
+        for target in targets:
+            await self._async_wait_for_manifest(Workspace(self.config_dir, target), installed)
+        if names:
+            await self._async_run(names, write=True)
+
+    async def _async_wait_for_manifest(self, workspace: Workspace, installed: str) -> None:
+        if parse_version(installed) is None:
+            # A commit hash: nothing in the manifest to compare it with.
             return
-        workspace = Workspace(self.config_dir, ps.config.target)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + UPDATE_SETTLE_TIMEOUT
-        while _parse_version(installed) is not None:
+        while True:
             on_disk = await self.hass.async_add_executor_job(workspace.manifest_version)
-            if _same_version(on_disk, installed):
-                break
+            if same_version(on_disk, installed):
+                return
             if loop.time() >= deadline:
                 _LOGGER.warning(
                     "%s reports %s installed but manifest.json still says %s; checking anyway",
-                    ps.config.target,
+                    workspace.target,
                     installed,
                     on_disk,
                 )
-                break
+                return
             await asyncio.sleep(UPDATE_POLL_INTERVAL)
-        if name in self.status:
-            self.status[name].preflight = None
-            await self.async_run([name], write=True, trigger="update")
 
-    def _start_preflight(self, name: str, version: str, release_url: str | None) -> None:
-        self._spawn(self._async_preflight(name, version, release_url), f"preflight {name}")
+    async def _async_preflight(
+        self, names: list[str], version: str, release_url: str | None
+    ) -> None:
+        """Dry-run sets against the source of a release HACS is offering.
 
-    async def _async_preflight(self, name: str, version: str, release_url: str | None) -> None:
-        """Dry-run the set against the source of a release HACS is offering."""
-        ps = self.sets.get(name)
-        if ps is None or ps.config is None or ps.error:
-            return
-        repository = ps.config.repository
-        if repository is None and release_url and (match := _RELEASE_URL.match(release_url)):
-            repository = match.group(1)
+        Sets that share a repository share one download. A set whose diffs haven't changed
+        since it was last tested against this version isn't tested again.
+        """
+        by_repository: dict[str | None, list[str]] = {}
+        for name in names:
+            ps = self.sets.get(name)
+            if ps is None or ps.config is None or ps.error:
+                continue
+            previous = self.status[name].preflight
+            if (
+                previous
+                and previous.version == version
+                and previous.fingerprint == ps.fingerprint
+                and previous.result != PREFLIGHT_UNKNOWN
+            ):
+                continue
+            repository = ps.config.repository
+            if repository is None and release_url and (match := _RELEASE_URL.match(release_url)):
+                repository = match.group(1)
+            by_repository.setdefault(repository, []).append(name)
+
+        for repository, group in by_repository.items():
+            results = await self._async_preflight_group(repository, group, version)
+            for name, preflight in results.items():
+                if name not in self.status:
+                    continue
+                self.status[name].preflight = preflight
+                if preflight.result == PREFLIGHT_WILL_BREAK:
+                    _LOGGER.error(
+                        "Patch set %s will not apply to %s: %s", name, version, preflight.message
+                    )
+                self._publish(name)
+
+    async def _async_preflight_group(
+        self, repository: str | None, names: list[str], version: str
+    ) -> dict[str, Preflight]:
+        def unknown(message: str) -> dict[str, Preflight]:
+            return {
+                n: Preflight(version, PREFLIGHT_UNKNOWN, self.sets[n].fingerprint, message)
+                for n in names
+            }
 
         if repository is None:
-            preflight = Preflight(version, PREFLIGHT_UNKNOWN, "GitHub repository unknown")
-        else:
-            try:
-                data = await self._async_download(
-                    f"https://github.com/{repository}/archive/{quote(version, safe='')}.tar.gz"
+            return unknown("GitHub repository unknown")
+        url = f"https://github.com/{repository}/archive/{quote(version, safe='')}.tar.gz"
+        try:
+            data = await self._async_download(url)
+            return {
+                name: await self.hass.async_add_executor_job(
+                    _preflight_from_tarball, self.sets[name], data, version
                 )
-                preflight = await self.hass.async_add_executor_job(
-                    _preflight_from_tarball, ps, data, version
-                )
-            except (aiohttp.ClientError, TimeoutError, PatchSetError) as err:
-                _LOGGER.warning("Pre-flight for %s %s failed: %s", name, version, err)
-                preflight = Preflight(version, PREFLIGHT_UNKNOWN, str(err))
+                for name in names
+            }
+        except (aiohttp.ClientError, TimeoutError, PatchSetError) as err:
+            _LOGGER.warning("Pre-flight against %s %s failed: %s", repository, version, err)
+            return unknown(str(err))
 
-        status = self.status.get(name)
-        if status is None:
-            return
-        status.preflight = preflight
-        if preflight.result == PREFLIGHT_WILL_BREAK:
-            _LOGGER.error(
-                "Patch set %s will not apply to %s %s: %s",
-                name,
-                ps.config.target,
-                version,
-                preflight.message,
-            )
-        self._sync_issues(name, ps)
-        self._publish(name)
-
-    async def _async_download(self, url: str) -> bytes:
+    async def _async_download(self, url: str) -> bytearray:
         session = async_get_clientsession(self.hass)
         timeout = aiohttp.ClientTimeout(total=PREFLIGHT_TIMEOUT)
         async with session.get(url, timeout=timeout) as response:
@@ -524,11 +544,44 @@ class PatchManager:
                 data += chunk
                 if len(data) > PREFLIGHT_MAX_BYTES:
                     raise PatchSetError(f"release archive larger than {PREFLIGHT_MAX_BYTES} bytes")
-            return bytes(data)
+            return data
 
     # Status surface
 
+    def describe(self, name: str) -> dict[str, Any]:
+        """One view of a set, shared by the sensor, service responses and diagnostics."""
+        ps = self.sets[name]
+        status = self.status[name]
+        config = ps.config
+        preflight = status.active_preflight
+        return {
+            "state": status.state,
+            "target": config.target if config else None,
+            "versions": str(config.versions) if config else None,
+            "description": config.description if config else None,
+            "auto_restart": config.auto_restart if config else None,
+            "diffs": [diff.name for diff in ps.diffs],
+            "target_version": status.target_version,
+            "message": status.message,
+            "failure": status.failure.as_dict() if status.failure else None,
+            "last_run": status.last_run.isoformat() if status.last_run else None,
+            "last_action": status.last_action,
+            "restart_required": name in self._boot.restarts,
+            "update_entity": status.update_entity,
+            "preflight": (
+                {
+                    "version": preflight.version,
+                    "result": preflight.result,
+                    "message": preflight.message,
+                    "failure": preflight.failure.as_dict() if preflight.failure else None,
+                }
+                if preflight
+                else None
+            ),
+        }
+
     def _publish(self, name: str) -> None:
+        self._sync_issues(name)
         async_dispatcher_send(self.hass, f"{SIGNAL_STATUS_UPDATED}_{name}")
 
     def _logbook(self, name: str, message: str) -> None:
@@ -540,10 +593,11 @@ class PatchManager:
             {"name": f"Patch {name}", "message": message, "domain": DOMAIN, "entity_id": entity_id},
         )
 
-    def _sync_issues(self, name: str, ps: PatchSet | None) -> None:
+    def _sync_issues(self, name: str) -> None:
         """Create the issues the set's status calls for and delete the rest."""
-        status = self.status.get(name)
         wanted: dict[str, dict[str, str]] = {}
+        ps = self.sets.get(name)
+        status = self.status.get(name)
         if ps is not None and status is not None:
             target = ps.config.target if ps.config else "?"
             base = {"name": name, "target": target, "version": str(status.target_version)}
@@ -552,70 +606,68 @@ class PatchManager:
                 wanted[ISSUE_FAILED] = {**base, "detail": detail}
             if status.state == STATE_VERSION_MISMATCH and ps.config:
                 wanted[ISSUE_VERSION_MISMATCH] = {**base, "versions": str(ps.config.versions)}
-            if status.preflight and status.preflight.result == PREFLIGHT_WILL_BREAK:
-                pf = status.preflight
-                detail = pf.failure.describe() if pf.failure else str(pf.message)
-                wanted[ISSUE_WILL_BREAK] = {**base, "new_version": pf.version, "detail": detail}
-            if status.restart_issue:
-                wanted[status.restart_issue] = base
+            preflight = status.active_preflight
+            if preflight and preflight.result == PREFLIGHT_WILL_BREAK:
+                wanted[ISSUE_WILL_BREAK] = {
+                    **base,
+                    "new_version": preflight.version,
+                    "detail": preflight.failure.describe()
+                    if preflight.failure
+                    else str(preflight.message),
+                }
+            restart = self._boot.restarts.get(name)
+            if restart in (ISSUE_RESTART_REQUIRED, ISSUE_RESTART_LOOP):
+                wanted[restart] = base
 
-        for suffix in (
-            ISSUE_FAILED,
-            ISSUE_VERSION_MISMATCH,
-            ISSUE_WILL_BREAK,
-            ISSUE_RESTART_REQUIRED,
-            ISSUE_RESTART_LOOP,
-        ):
+        for suffix in ISSUES:
             issue_id = f"{name}_{suffix}"
-            if suffix in wanted:
-                ir.async_create_issue(
-                    self.hass,
-                    DOMAIN,
-                    issue_id,
-                    is_fixable=False,
-                    severity=ir.IssueSeverity.WARNING
-                    if suffix == ISSUE_RESTART_REQUIRED
-                    else ir.IssueSeverity.ERROR,
-                    translation_key=suffix,
-                    translation_placeholders=wanted[suffix],
-                )
-            else:
+            if suffix not in wanted:
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+                continue
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING
+                if suffix == ISSUE_RESTART_REQUIRED
+                else ir.IssueSeverity.ERROR,
+                translation_key=suffix,
+                translation_placeholders=wanted[suffix],
+            )
 
-    async def _async_save(self) -> None:
-        await self._store.async_save(
-            {"auto_restart": self._stored.auto_restart, "reverted": self._stored.reverted}
-        )
-
-    def _spawn(self, coro: Any, name: str) -> None:
-        task = self.entry.async_create_background_task(self.hass, coro, f"{DOMAIN} {name}")
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-
-def _parse_version(value: str | None) -> Version | None:
-    if value is None:
-        return None
-    try:
-        return Version(value)
-    except InvalidVersion:
-        return None
+    def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
+        self.entry.async_create_background_task(self.hass, coro, f"{DOMAIN} {name}")
 
 
-def _same_version(a: str | None, b: str | None) -> bool:
-    """Compare a HACS version (often a tag like "v0.41.0") with a manifest version."""
+def _target_loaded(target: str) -> bool:
+    """True if Python already imported the target, so patched files need a restart.
+
+    Checked after writing: an import that starts later reads the new files.
+    """
+    prefix = f"custom_components.{target}"
+    return any(m == prefix or m.startswith(prefix + ".") for m in list(sys.modules))
+
+
+def same_version(a: str | None, b: str | None) -> bool:
+    """Compare a HACS version (often a tag like "v0.41.0") with a manifest version.
+
+    PEP 440 already ignores a leading "v"; the string fallback covers versions that
+    aren't PEP 440 at all.
+    """
     if a is None or b is None:
         return False
-    va, vb = _parse_version(a), _parse_version(b)
+    va, vb = parse_version(a), parse_version(b)
     if va is not None and vb is not None:
         return va == vb
     return a.removeprefix("v") == b.removeprefix("v")
 
 
-def _preflight_from_tarball(ps: PatchSet, data: bytes, version: str) -> Preflight:
-    assert ps.config is not None
+def _preflight_from_tarball(ps: PatchSet, data: bytearray, version: str) -> Preflight:
     files = patchset.read_tarball(data, patchset.preflight_paths(ps))
     result = patchset.preflight(ps, files)
     if result.state == "failed":
-        return Preflight(version, PREFLIGHT_WILL_BREAK, result.message, result.failure)
-    return Preflight(version, PREFLIGHT_WILL_APPLY, result.message)
+        return Preflight(
+            version, PREFLIGHT_WILL_BREAK, ps.fingerprint, result.message, result.failure
+        )
+    return Preflight(version, PREFLIGHT_WILL_APPLY, ps.fingerprint, result.message)

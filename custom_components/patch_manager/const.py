@@ -40,6 +40,13 @@ ISSUE_VERSION_MISMATCH: Final = "version_mismatch"
 ISSUE_WILL_BREAK: Final = "will_break"
 ISSUE_RESTART_REQUIRED: Final = "restart_required"
 ISSUE_RESTART_LOOP: Final = "restart_loop"
+ISSUES: Final = (
+    ISSUE_FAILED,
+    ISSUE_VERSION_MISMATCH,
+    ISSUE_WILL_BREAK,
+    ISSUE_RESTART_REQUIRED,
+    ISSUE_RESTART_LOOP,
+)
 
 # After HACS reports a new installed_version, how long to wait for the manifest on disk to
 # catch up before giving up.
@@ -48,5 +55,3 @@ UPDATE_POLL_INTERVAL: Final = 2
 
 PREFLIGHT_MAX_BYTES: Final = 50 * 1024 * 1024
 PREFLIGHT_TIMEOUT: Final = 60
-
-EVENT_LOGBOOK_ENTRY: Final = "logbook_entry"

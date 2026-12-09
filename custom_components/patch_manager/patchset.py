@@ -7,7 +7,7 @@ in the executor.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 import json
@@ -193,9 +193,6 @@ class Workspace:
             raise PathRefused(f"refusing path {rel!r}: resolves outside {self.root}")
         return current
 
-    def exists(self) -> bool:
-        return self.root.is_dir()
-
     def read(self, rel: str) -> str | None:
         path = self.resolve(rel)
         try:
@@ -224,14 +221,19 @@ def manifest_version_from(text: str | None) -> str | None:
     return str(version) if version is not None else None
 
 
-def version_allowed(version: str | None, versions: SpecifierSet) -> bool:
-    if version is None:
-        return False
+def parse_version(value: str | None) -> Version | None:
+    if value is None:
+        return None
     try:
-        # A beta of an otherwise-covered release should still be patched.
-        return versions.contains(Version(version), prereleases=True)
+        return Version(value)
     except InvalidVersion:
-        return False
+        return None
+
+
+def version_allowed(version: str | None, versions: SpecifierSet) -> bool:
+    parsed = parse_version(version)
+    # A beta of an otherwise-covered release should still be patched.
+    return parsed is not None and versions.contains(parsed, prereleases=True)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -266,13 +268,7 @@ class Failure:
         return f"{self.diff}: {self.file}: {where}: {self.reason}"
 
     def as_dict(self) -> dict[str, object]:
-        return {
-            "diff": self.diff,
-            "file": self.file,
-            "hunk": self.hunk,
-            "header": self.header,
-            "reason": self.reason,
-        }
+        return asdict(self)
 
 
 @dataclass
@@ -338,17 +334,18 @@ def evaluate(diffs: Iterable[DiffFile], read: Reader) -> Evaluation:
     return evaluation
 
 
-def apply(workspace: Workspace, diffs: Iterable[DiffFile], backup_dir: Path) -> Evaluation:
+def apply(
+    workspace: Workspace, diffs: Iterable[DiffFile], backup_dir: Path, version: str | None
+) -> Evaluation:
     """Evaluate against disk and, if pending, write every changed file or none of them.
 
-    Originals go to `backup_dir` first. A backup taken on a different target version is
-    replaced only once the new write has succeeded.
+    Originals go to `backup_dir` first, tagged with the target's `version`. A backup taken
+    on a different version is replaced only once the new write has succeeded.
     """
     evaluation = evaluate(diffs, workspace.read)
     if evaluation.state != "pending":
         return evaluation
 
-    version = workspace.manifest_version()
     changed = evaluation.changed
     meta = _read_backup_meta(backup_dir)
 
@@ -366,14 +363,9 @@ def apply(workspace: Workspace, diffs: Iterable[DiffFile], backup_dir: Path) -> 
         shutil.rmtree(staging, ignore_errors=True)
         _write_backup(staging, version, {p: evaluation.originals[p] for p in changed})
 
-    written: list[str] = []
     try:
-        for path, content in changed.items():
-            workspace.write(path, content)
-            written.append(path)
+        _write_all(workspace, changed, evaluation.originals)
     except BaseException:
-        for path in written:
-            workspace.write(path, evaluation.originals[path])
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -384,8 +376,11 @@ def apply(workspace: Workspace, diffs: Iterable[DiffFile], backup_dir: Path) -> 
     return evaluation
 
 
-def revert(workspace: Workspace, backup_dir: Path) -> list[str]:
-    """Restore stored originals. Refuses if the target was updated since the backup."""
+def revert(workspace: Workspace, backup_dir: Path) -> tuple[list[str], str | None]:
+    """Restore stored originals. Refuses if the target was updated since the backup.
+
+    Returns the restored paths and the target version they were restored on.
+    """
     meta = _read_backup_meta(backup_dir)
     if meta is None:
         raise PatchSetError("no backup to restore")
@@ -404,23 +399,24 @@ def revert(workspace: Workspace, backup_dir: Path) -> list[str]:
         else:
             restore[rel] = None
 
-    current = {rel: workspace.read(rel) for rel in restore}
+    _write_all(workspace, restore, {rel: workspace.read(rel) for rel in restore})
+    shutil.rmtree(backup_dir)
+    return sorted(restore), version
+
+
+def _write_all(
+    workspace: Workspace, new: dict[str, str | None], old: dict[str, str | None]
+) -> None:
+    """Write every file in `new`; if any write fails, put the ones already written back."""
     written: list[str] = []
     try:
-        for rel, content in restore.items():
+        for rel, content in new.items():
             workspace.write(rel, content)
             written.append(rel)
     except BaseException:
         for rel in written:
-            workspace.write(rel, current[rel])
+            workspace.write(rel, old[rel])
         raise
-
-    shutil.rmtree(backup_dir)
-    return sorted(restore)
-
-
-def has_backup(backup_dir: Path) -> bool:
-    return _read_backup_meta(backup_dir) is not None
 
 
 def _read_backup_meta(backup_dir: Path) -> dict | None:
@@ -465,7 +461,7 @@ def preflight_paths(patch_set: PatchSet) -> set[str]:
     return paths
 
 
-def read_tarball(data: bytes, wanted: set[str]) -> dict[str, str]:
+def read_tarball(data: bytes | bytearray, wanted: set[str]) -> dict[str, str]:
     """Read selected files from a GitHub source archive, in memory.
 
     GitHub archives wrap everything in one `<repo>-<ref>/` folder, which is dropped.
@@ -480,6 +476,8 @@ def read_tarball(data: bytes, wanted: set[str]) -> dict[str, str]:
                 _, _, rel = member.name.partition("/")
                 if rel in wanted and (handle := archive.extractfile(member)) is not None:
                     files[rel] = handle.read().decode(_ENCODING, _ERRORS)
+                    if len(files) == len(wanted):
+                        break
     except (tarfile.TarError, EOFError, OSError) as err:
         raise PatchSetError(f"unreadable release archive: {err}") from err
     return files

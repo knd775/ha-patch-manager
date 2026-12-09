@@ -145,8 +145,8 @@ async def test_conflict_fails_and_names_the_hunk(hass: HomeAssistant, config_dir
     assert (config_dir / CONFIG_FLOW).read_text() == original
     state = hass.states.get(SENSOR)
     assert state.state == "failed"
-    assert state.attributes["failing_file"] == CONFIG_FLOW
-    assert state.attributes["failing_hunk"] == 1
+    assert state.attributes["failure"]["file"] == CONFIG_FLOW
+    assert state.attributes["failure"]["hunk"] == 1
     issue = ir.async_get(hass).async_get_issue(DOMAIN, "localthings_failed")
     assert issue is not None
     assert "hunk #1 `@@ -267,6 +267,15 @@" in issue.translation_placeholders["detail"]
@@ -179,6 +179,20 @@ async def test_restart_needed_raises_repair(
     assert hass.states.get(SENSOR).attributes["restart_required"] is True
     assert issue_ids(hass) == {"localthings_restart_required"}
     assert restarts == []
+
+
+async def test_restart_issue_survives_entry_reload(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    entry = await setup_entry(hass)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    # Reloading the entry isn't a restart; the patched files still aren't loaded.
+    assert issue_ids(hass) == {"localthings_restart_required"}
+    assert hass.states.get(SENSOR).attributes["restart_required"] is True
 
 
 async def test_auto_restart_once_per_boot(
@@ -319,9 +333,31 @@ async def test_preflight_on_new_release(
 
     state = hass.states.get(SENSOR)
     assert state.state == expected_state
-    assert state.attributes["preflight_version"] == "v0.42.0"
-    assert state.attributes["preflight_result"] == expected_result
+    assert state.attributes["preflight"]["version"] == "v0.42.0"
+    assert state.attributes["preflight"]["result"] == expected_result
     assert ("localthings_will_break" in issue_ids(hass)) is (expected_result == "will_break")
+    assert aioclient_mock.call_count == 1
+
+
+async def test_preflight_downloads_once_for_sets_sharing_a_release(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, "first", yaml_text=YAML_WITH_ENTITY)
+    write_patch_set(config_dir, "second", yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    aioclient_mock.get(TARBALL_URL, content=release_tarball("v0.40.0", "0.42.0"))
+
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("sensor.patch_first").state == "will_break"
+    assert hass.states.get("sensor.patch_second").state == "will_break"
+    assert aioclient_mock.call_count == 1
+
+    # Reloading with unchanged diffs doesn't fetch the release again.
+    await hass.services.async_call(DOMAIN, "reload", blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert aioclient_mock.call_count == 1
 
 
@@ -347,7 +383,7 @@ async def test_preflight_clears_once_the_update_is_installed(
 
     state = hass.states.get(SENSOR)
     assert state.state == "applied"
-    assert state.attributes["preflight_result"] is None
+    assert state.attributes["preflight"] is None
     assert "localthings_will_break" not in issue_ids(hass)
 
 
@@ -376,7 +412,7 @@ async def test_preflight_download_error_is_unknown(
 
     state = hass.states.get(SENSOR)
     assert state.state == "applied"
-    assert state.attributes["preflight_result"] == "unknown"
+    assert state.attributes["preflight"]["result"] == "unknown"
 
 
 async def test_discovers_hacs_update_entity(hass: HomeAssistant, config_dir: Path) -> None:
@@ -477,7 +513,7 @@ async def test_diagnostics_exclude_diff_contents(hass: HomeAssistant, config_dir
 
     (patch_set,) = diagnostics["sets"]
     assert patch_set["name"] == "localthings"
-    assert patch_set["status"]["state"] == "applied"
+    assert patch_set["state"] == "applied"
     assert patch_set["diffs"][0]["files"] == [CONFIG_FLOW]
     text = json.dumps(diagnostics)
     assert "LOCAL PATCH" not in text

@@ -58,7 +58,8 @@ def load(config_dir: Path, name: str = "localthings") -> PatchSet:
 def apply(config_dir: Path, ps: PatchSet) -> patchset.Evaluation:
     assert ps.config is not None
     workspace = Workspace(config_dir, ps.config.target)
-    return patchset.apply(workspace, ps.diffs, config_dir / ".storage/patch_manager" / ps.name)
+    backup = config_dir / ".storage/patch_manager" / ps.name
+    return patchset.apply(workspace, ps.diffs, backup, workspace.manifest_version())
 
 
 def read(config_dir: Path, rel: str = CONFIG_FLOW) -> str:
@@ -343,8 +344,11 @@ class TestBackupsAndRevert:
         assert meta == {"target_version": "0.41.0", "files": {CONFIG_FLOW: {"existed": True}}}
         assert (config_dir / self.backup / "files" / CONFIG_FLOW).read_text() == original
 
-        files = patchset.revert(Workspace(config_dir, "localthings"), config_dir / self.backup)
+        files, version = patchset.revert(
+            Workspace(config_dir, "localthings"), config_dir / self.backup
+        )
         assert files == [CONFIG_FLOW]
+        assert version == "0.41.0"
         assert read(config_dir) == original
         assert not (config_dir / self.backup).exists()
 

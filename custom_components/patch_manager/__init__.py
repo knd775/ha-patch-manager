@@ -70,20 +70,17 @@ def _register_services(hass: HomeAssistant) -> None:
             )
         return manager, names
 
-    def response(statuses: dict) -> ServiceResponse:
-        return {"sets": {name: status.as_dict() for name, status in statuses.items()}}
-
     async def check(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return response(await manager.async_run(names, write=False, trigger="service"))
+        return {"sets": await manager.async_check(names)}
 
     async def apply(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return response(await manager.async_run(names, write=True, trigger="service"))
+        return {"sets": await manager.async_apply(names)}
 
     async def revert(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return response(await manager.async_revert(names))
+        return {"sets": await manager.async_revert(names)}
 
     async def reload(call: ServiceCall) -> None:
         manager, _ = manager_and_names(call)

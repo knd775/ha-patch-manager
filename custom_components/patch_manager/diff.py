@@ -287,8 +287,10 @@ def _find(lines: Sequence[str], needle: list[str], expected: int, lo: int) -> in
     if hi < lo:
         return None
 
+    first = needle[0]
+
     def matches(start: int) -> bool:
-        return list(lines[start : start + n]) == needle
+        return lines[start] == first and list(lines[start : start + n]) == needle
 
     expected = min(max(expected, lo), hi)
     if matches(expected):
