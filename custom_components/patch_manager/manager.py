@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import logging
@@ -35,6 +36,7 @@ from .const import (
     ISSUE_VERSION_MISMATCH,
     ISSUE_WILL_BREAK,
     ISSUES,
+    MARKETPLACE_DOMAIN,
     PATCHES_FOLDER,
     PREFLIGHT_MAX_BYTES,
     PREFLIGHT_TIMEOUT,
@@ -63,8 +65,9 @@ BOOT_KEY = f"{DOMAIN}_boot"
 
 # The Marketplace's release_url is .../releases/tag/<version>, or the bare repository URL
 # for repositories without releases.
-_RELEASE_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)")
-MARKETPLACE_DOMAIN = "marketplace"
+_RELEASE_URL = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#]|$)"
+)
 
 # Values in _Boot.restarts. A "scheduled" set is covered by a restart already requested.
 _SCHEDULED = "scheduled"
@@ -170,6 +173,15 @@ class PatchManager:
 
     async def _async_on_started(self, _hass: HomeAssistant) -> None:
         self._attach_update_entities()
+        # If the Marketplace loads later (a setup retry, a reload), look again then.
+        for entry in self.hass.config_entries.async_entries(MARKETPLACE_DOMAIN):
+            unsub = entry.async_on_state_change(self._on_marketplace_state_change)
+            self.entry.async_on_unload(lambda unsub=unsub: _quietly(unsub))
+
+    @callback
+    def _on_marketplace_state_change(self) -> None:
+        if self.hass.config_entries.async_loaded_entries(MARKETPLACE_DOMAIN):
+            self._attach_update_entities()
 
     async def async_unload(self) -> None:
         # Background tasks belong to the config entry, which cancels them on unload.
@@ -684,6 +696,13 @@ class PatchManager:
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
         self.entry.async_create_background_task(self.hass, coro, f"{DOMAIN} {name}")
+
+
+def _quietly(unsub: Callable[[], None]) -> None:
+    # Home Assistant drops an entry's state-change listeners when the entry is removed,
+    # after which its unsubscribe callable raises.
+    with suppress(AttributeError, ValueError):
+        unsub()
 
 
 def _target_loaded(target: str) -> bool:

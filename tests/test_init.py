@@ -524,6 +524,30 @@ async def test_discovers_marketplace_update_entity(hass: HomeAssistant, config_d
     assert hass.states.get(SENSOR).attributes["update_entity"] == entity.entity_id
 
 
+async def test_discovers_marketplace_entity_when_it_loads_late(
+    hass: HomeAssistant, config_dir: Path
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    registry = er.async_get(hass)
+    entity = registry.async_get_or_create(
+        "update", "marketplace", "123456", suggested_object_id="lt"
+    )
+    marketplace = MockConfigEntry(domain="marketplace", state=ConfigEntryState.SETUP_RETRY)
+    marketplace.add_to_hass(hass)
+    marketplace.runtime_data = SimpleNamespace(
+        repositories=SimpleNamespace(
+            list_all=[SimpleNamespace(data=SimpleNamespace(domain="localthings", id="123456"))]
+        )
+    )
+    await setup_entry(hass)
+    assert hass.states.get(SENSOR).attributes["update_entity"] is None
+
+    marketplace.mock_state(hass, ConfigEntryState.LOADED)
+    await hass.async_block_till_done()
+    assert hass.states.get(SENSOR).attributes["update_entity"] == entity.entity_id
+
+
 async def test_check_service_reports_without_writing(hass: HomeAssistant, config_dir: Path) -> None:
     install_localthings(config_dir)
     await setup_entry(hass)

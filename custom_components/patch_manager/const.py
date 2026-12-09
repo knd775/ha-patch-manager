@@ -3,6 +3,7 @@
 from typing import Final
 
 DOMAIN: Final = "patch_manager"
+MARKETPLACE_DOMAIN: Final = "marketplace"
 
 PATCHES_FOLDER: Final = "patches"
 STORAGE_KEY: Final = f"{DOMAIN}.state"
