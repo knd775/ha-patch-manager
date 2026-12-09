@@ -1,0 +1,92 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Patch Manager",
+        "description": "Patch sets are read from the `patches` folder in your configuration directory. There is nothing else to set up."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Patch Manager is already set up."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "patch_set": {
+        "state": {
+          "applied": "Applied",
+          "pending": "Pending",
+          "failed": "Failed",
+          "version_mismatch": "Version mismatch",
+          "will_break": "Will break"
+        }
+      }
+    }
+  },
+  "issues": {
+    "failed": {
+      "title": "Patch set {name} failed",
+      "description": "Patch set **{name}** could not be applied to {target} {version}. Nothing was written.\n\n{detail}\n\nUpdate the diff for this version, then call `patch_manager.apply`."
+    },
+    "version_mismatch": {
+      "title": "Patch set {name} skipped: {target} {version} is not covered",
+      "description": "Patch set **{name}** covers {target} versions `{versions}`, but {version} is installed, so it was not applied. Check the diff against the new version and widen `versions` in its `patch.yaml`, then call `patch_manager.reload` and `patch_manager.apply`."
+    },
+    "will_break": {
+      "title": "Updating {target} to {new_version} will break patch set {name}",
+      "description": "A dry run of patch set **{name}** against {target} {new_version} failed:\n\n{detail}\n\nIf you update, the patch will not be applied. Prepare a diff for {new_version} first, or hold off on the update."
+    },
+    "restart_required": {
+      "title": "Restart to load patch set {name}",
+      "description": "Patch set **{name}** changed files in {target} {version} after it was loaded. Restart Home Assistant for the changes to take effect."
+    },
+    "restart_loop": {
+      "title": "Patch set {name} keeps being re-applied",
+      "description": "Patch set **{name}** was applied to {target} {version} and Home Assistant restarted, but after the restart it had to be applied again. Something is undoing the patch on every boot, so Patch Manager did not restart again. Check what writes to `custom_components/{target}`."
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "Patch Manager is not set up."
+    },
+    "unknown_patch_set": {
+      "message": "Unknown patch set(s): {names}."
+    }
+  },
+  "services": {
+    "check": {
+      "name": "Check",
+      "description": "Dry-runs patch sets and reports their status without writing anything.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "apply": {
+      "name": "Apply",
+      "description": "Applies pending patch sets. Each set is written in full or not at all.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "revert": {
+      "name": "Revert",
+      "description": "Restores the files backed up before patch sets were applied. Reverted sets stay unapplied until you call apply or the target is updated.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "reload": {
+      "name": "Reload",
+      "description": "Re-reads the patches folder and checks every set."
+    }
+  }
+}

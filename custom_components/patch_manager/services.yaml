@@ -1,0 +1,22 @@
+check:
+  fields:
+    name:
+      example: localthings
+      selector:
+        text:
+          multiple: true
+apply:
+  fields:
+    name:
+      example: localthings
+      selector:
+        text:
+          multiple: true
+revert:
+  fields:
+    name:
+      example: localthings
+      selector:
+        text:
+          multiple: true
+reload:

@@ -1,0 +1,484 @@
+"""Integration tests running Patch Manager inside Home Assistant."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+
+from homeassistant import config_entries
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
+import pytest
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+    async_mock_service,
+)
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+
+from custom_components.patch_manager import manager as manager_module
+from custom_components.patch_manager.const import DOMAIN
+from custom_components.patch_manager.diagnostics import async_get_config_entry_diagnostics
+
+from .helpers import CONFIG_FLOW, FIXTURES, install_localthings, release_tarball, write_patch_set
+
+SENSOR = "sensor.patch_localthings"
+UPDATE_ENTITY = "update.localthings_update"
+PATCHED_MARKER = "class DeviceUnauthorized(UnexpectedResponse):"
+TARBALL_URL = "https://github.com/mbillow/localthings/archive/v0.42.0.tar.gz"
+YAML_WITH_ENTITY = (
+    f'target: localthings\nversions: ">=0.41,<0.43"\nupdate_entity: {UPDATE_ENTITY}\n'
+)
+
+
+async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
+    entry = MockConfigEntry(domain=DOMAIN, title="Patch Manager")
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def patched(config_dir: Path) -> bool:
+    return PATCHED_MARKER in (config_dir / CONFIG_FLOW).read_text()
+
+
+def issue_ids(hass: HomeAssistant) -> set[str]:
+    return {issue_id for domain, issue_id in ir.async_get(hass).issues if domain == DOMAIN}
+
+
+@pytest.fixture
+def target_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pretend LocalThings is already imported, so patching it needs a restart."""
+    monkeypatch.setitem(
+        sys.modules, "custom_components.localthings", ModuleType("custom_components.localthings")
+    )
+
+
+def set_update_entity(hass: HomeAssistant, installed: str, latest: str) -> None:
+    hass.states.async_set(
+        UPDATE_ENTITY,
+        "on" if installed != latest else "off",
+        {
+            "installed_version": installed,
+            "latest_version": latest,
+            "release_url": f"https://github.com/mbillow/localthings/releases/{latest}",
+        },
+    )
+
+
+async def test_config_flow_single_instance(hass: HomeAssistant, config_dir: Path) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "single_instance_allowed"
+
+
+async def test_startup_applies_pending_set(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    logbook = async_capture_events(hass, "logbook_entry")
+
+    await setup_entry(hass)
+
+    assert patched(config_dir)
+    state = hass.states.get(SENSOR)
+    assert state is not None
+    assert state.state == "applied"
+    assert state.attributes["target_version"] == "0.41.0"
+    assert state.attributes["diffs"] == ["0001-owner-uuid.diff"]
+    assert state.attributes["restart_required"] is False
+    assert [e.data["message"] for e in logbook] == ["applied 1 diff(s) to localthings 0.41.0"]
+    assert logbook[0].data["entity_id"] == SENSOR
+    # LocalThings wasn't imported yet, so there's nothing to restart for.
+    assert issue_ids(hass) == set()
+
+
+async def test_startup_with_set_already_applied(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    await setup_entry(hass)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    logbook = async_capture_events(hass, "logbook_entry")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(SENSOR).state == "applied"
+    assert logbook == []
+
+
+async def test_version_mismatch(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir, version="0.43.0")
+    write_patch_set(config_dir)
+    await setup_entry(hass)
+
+    assert not patched(config_dir)
+    assert hass.states.get(SENSOR).state == "version_mismatch"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "localthings_version_mismatch")
+    assert issue is not None
+    assert issue.translation_placeholders["version"] == "0.43.0"
+    assert issue.translation_placeholders["versions"] == "<0.43,>=0.41"
+
+
+async def test_conflict_fails_and_names_the_hunk(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir, "v0.40.0")
+    write_patch_set(config_dir, yaml_text='target: localthings\nversions: ">=0.40"\n')
+    original = (config_dir / CONFIG_FLOW).read_text()
+    await setup_entry(hass)
+
+    assert (config_dir / CONFIG_FLOW).read_text() == original
+    state = hass.states.get(SENSOR)
+    assert state.state == "failed"
+    assert state.attributes["failing_file"] == CONFIG_FLOW
+    assert state.attributes["failing_hunk"] == 1
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "localthings_failed")
+    assert issue is not None
+    assert "hunk #1 `@@ -267,6 +267,15 @@" in issue.translation_placeholders["detail"]
+
+
+async def test_target_not_installed(hass: HomeAssistant, config_dir: Path) -> None:
+    write_patch_set(config_dir)
+    await setup_entry(hass)
+    state = hass.states.get(SENSOR)
+    assert state.state == "failed"
+    assert state.attributes["message"] == "custom_components/localthings is not installed"
+
+
+async def test_broken_patch_yaml_shows_as_failed(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text="target: localthings\n")
+    await setup_entry(hass)
+    assert hass.states.get(SENSOR).state == "failed"
+    assert "localthings_failed" in issue_ids(hass)
+
+
+async def test_restart_needed_raises_repair(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    restarts = async_mock_service(hass, "homeassistant", "restart")
+    await setup_entry(hass)
+
+    assert hass.states.get(SENSOR).attributes["restart_required"] is True
+    assert issue_ids(hass) == {"localthings_restart_required"}
+    assert restarts == []
+
+
+async def test_auto_restart_once_per_boot(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(
+        config_dir, yaml_text='target: localthings\nversions: ">=0.41"\nauto_restart: true\n'
+    )
+    restarts = async_mock_service(hass, "homeassistant", "restart")
+    await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(restarts) == 1
+    assert issue_ids(hass) == set()
+
+    # Same boot: revert and re-apply. Patch Manager must not restart again.
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    await hass.services.async_call(DOMAIN, "apply", blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(restarts) == 1
+    assert issue_ids(hass) == {"localthings_restart_required"}
+
+
+async def test_restart_loop_guard_across_boots(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(
+        config_dir, yaml_text='target: localthings\nversions: ">=0.41"\nauto_restart: true\n'
+    )
+    restarts = async_mock_service(hass, "homeassistant", "restart")
+    entry = await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(restarts) == 1
+
+    # "Reboot" with something having undone the patch in between.
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop(manager_module.BOOT_KEY)
+    install_localthings(config_dir)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert patched(config_dir)
+    assert len(restarts) == 1
+    assert issue_ids(hass) == {"localthings_restart_loop"}
+
+
+async def test_restart_loop_guard_resets_after_a_clean_boot(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(
+        config_dir, yaml_text='target: localthings\nversions: ">=0.41"\nauto_restart: true\n'
+    )
+    restarts = async_mock_service(hass, "homeassistant", "restart")
+    entry = await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    # A clean boot: the patch is still there.
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop(manager_module.BOOT_KEY)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(restarts) == 1
+
+    # Next boot after an unrelated revert: restarting is allowed again.
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.data.pop(manager_module.BOOT_KEY)
+    install_localthings(config_dir)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(restarts) == 2
+
+
+async def test_hacs_update_triggers_reapply(
+    hass: HomeAssistant, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "UPDATE_POLL_INTERVAL", 0.01)
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    assert patched(config_dir)
+    assert hass.states.get(SENSOR).attributes["update_entity"] == UPDATE_ENTITY
+
+    # HACS reports the new version before its files are all on disk.
+    set_update_entity(hass, "v0.42.0", "v0.42.0")
+    await asyncio.sleep(0.05)
+    assert hass.states.get(SENSOR).attributes["target_version"] == "0.41.0"
+
+    install_localthings(config_dir, version="0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert patched(config_dir)
+    state = hass.states.get(SENSOR)
+    assert state.state == "applied"
+    assert state.attributes["target_version"] == "0.42.0"
+    assert state.attributes["last_action"] == "apply"
+
+
+async def test_hacs_update_to_broken_version(
+    hass: HomeAssistant, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "UPDATE_POLL_INTERVAL", 0.01)
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+
+    install_localthings(config_dir, "v0.40.0", version="0.42.0")
+    set_update_entity(hass, "v0.42.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(SENSOR).state == "failed"
+    assert "localthings_failed" in issue_ids(hass)
+
+
+@pytest.mark.parametrize(
+    ("tag", "expected_state", "expected_result"),
+    [("v0.41.0", "applied", "will_apply"), ("v0.40.0", "will_break", "will_break")],
+)
+async def test_preflight_on_new_release(
+    hass: HomeAssistant,
+    config_dir: Path,
+    aioclient_mock: AiohttpClientMocker,
+    tag: str,
+    expected_state: str,
+    expected_result: str,
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    aioclient_mock.get(TARBALL_URL, content=release_tarball(tag, "0.42.0"))
+
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    state = hass.states.get(SENSOR)
+    assert state.state == expected_state
+    assert state.attributes["preflight_version"] == "v0.42.0"
+    assert state.attributes["preflight_result"] == expected_result
+    assert ("localthings_will_break" in issue_ids(hass)) is (expected_result == "will_break")
+    assert aioclient_mock.call_count == 1
+
+
+async def test_preflight_clears_once_the_update_is_installed(
+    hass: HomeAssistant,
+    config_dir: Path,
+    aioclient_mock: AiohttpClientMocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(manager_module, "UPDATE_POLL_INTERVAL", 0.01)
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    aioclient_mock.get(TARBALL_URL, content=release_tarball("v0.40.0", "0.42.0"))
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).state == "will_break"
+
+    install_localthings(config_dir, version="0.42.0")  # a fixed release, as it turns out
+    set_update_entity(hass, "v0.42.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    state = hass.states.get(SENSOR)
+    assert state.state == "applied"
+    assert state.attributes["preflight_result"] is None
+    assert "localthings_will_break" not in issue_ids(hass)
+
+
+async def test_preflight_at_startup_when_update_already_offered(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    aioclient_mock.get(TARBALL_URL, content=release_tarball("v0.40.0", "0.42.0"))
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).state == "will_break"
+
+
+async def test_preflight_download_error_is_unknown(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    aioclient_mock.get(TARBALL_URL, status=404)
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    state = hass.states.get(SENSOR)
+    assert state.state == "applied"
+    assert state.attributes["preflight_result"] == "unknown"
+
+
+async def test_discovers_hacs_update_entity(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    registry = er.async_get(hass)
+    entity = registry.async_get_or_create("update", "hacs", "123456", suggested_object_id="lt")
+    hass.data["hacs"] = SimpleNamespace(
+        repositories=SimpleNamespace(
+            list_all=[
+                SimpleNamespace(data=SimpleNamespace(domain="other", id=1)),
+                SimpleNamespace(data=SimpleNamespace(domain="localthings", id=123456)),
+            ]
+        )
+    )
+    await setup_entry(hass)
+    assert hass.states.get(SENSOR).attributes["update_entity"] == entity.entity_id
+
+
+async def test_check_service_reports_without_writing(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    await setup_entry(hass)
+    write_patch_set(config_dir)
+    await hass.services.async_call(DOMAIN, "reload", blocking=True)
+    await hass.async_block_till_done()
+    assert hass.states.get(SENSOR).state == "pending"
+
+    response = await hass.services.async_call(
+        DOMAIN, "check", {"name": "localthings"}, blocking=True, return_response=True
+    )
+    assert response["sets"]["localthings"]["state"] == "pending"
+    assert not patched(config_dir)
+
+    response = await hass.services.async_call(DOMAIN, "apply", blocking=True, return_response=True)
+    assert response["sets"]["localthings"]["state"] == "applied"
+    assert patched(config_dir)
+
+
+async def test_revert_service(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    entry = await setup_entry(hass)
+    logbook = async_capture_events(hass, "logbook_entry")
+
+    await hass.services.async_call(DOMAIN, "revert", {"name": ["localthings"]}, blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == (
+        FIXTURES / "v0.41.0/config_flow.py"
+    ).read_text()
+    assert hass.states.get(SENSOR).state == "pending"
+    assert [e.data["message"] for e in logbook] == ["reverted 1 file(s) in localthings"]
+
+    # A reverted set stays reverted across restarts until it's applied on purpose.
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not patched(config_dir)
+    assert hass.states.get(SENSOR).attributes["message"] == (
+        "reverted; call patch_manager.apply to re-apply"
+    )
+
+    await hass.services.async_call(DOMAIN, "apply", blocking=True)
+    assert patched(config_dir)
+
+    # And nothing left to revert after a revert.
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    with pytest.raises(HomeAssistantError, match="no backup"):
+        await hass.services.async_call(DOMAIN, "revert", blocking=True)
+
+
+async def test_reload_adds_and_removes_sets(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, "first")
+    entry = await setup_entry(hass)
+    assert hass.states.get("sensor.patch_first") is not None
+
+    write_patch_set(config_dir, "second", diffs={})
+    (config_dir / "patches/first/patch.yaml").unlink()
+    await hass.services.async_call(DOMAIN, "reload", blocking=True)
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.patch_first") is None
+    assert hass.states.get("sensor.patch_second").state == "failed"
+    registry = er.async_get(hass)
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_first") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_second")
+
+
+async def test_unknown_set_name(hass: HomeAssistant, config_dir: Path) -> None:
+    await setup_entry(hass)
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(DOMAIN, "check", {"name": "nope"}, blocking=True)
+
+
+async def test_diagnostics_exclude_diff_contents(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    entry = await setup_entry(hass)
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+
+    (patch_set,) = diagnostics["sets"]
+    assert patch_set["name"] == "localthings"
+    assert patch_set["status"]["state"] == "applied"
+    assert patch_set["diffs"][0]["files"] == [CONFIG_FLOW]
+    text = json.dumps(diagnostics)
+    assert "LOCAL PATCH" not in text
+    assert "DeviceUnauthorized" not in text
