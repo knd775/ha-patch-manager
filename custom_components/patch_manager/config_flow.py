@@ -40,7 +40,7 @@ from .const import (
     SUBENTRY_PATCH_SET,
 )
 from .diff import DiffError
-from .manager import DiffDoesNotApply, PatchManager, async_download
+from .manager import DiffDoesNotApply, NameTaken, PatchManager, any_exists, async_download
 from .patchset import PreparedDiff
 
 
@@ -119,7 +119,9 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 if (
                     name in manager.sets
                     or name in taken
-                    or await self.hass.async_add_executor_job((manager.patches_dir / name).exists)
+                    or await self.hass.async_add_executor_job(
+                        any_exists, manager.patches_dir / name, manager.backup_root / name
+                    )
                 ):
                     raise _FormError("name_exists", CONF_NAME)
                 self._prepared = await self._async_prepare(
@@ -173,6 +175,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                     self._name,
                     {CONF_TARGET: self._target, **_settings(user_input, self._source_url)},
                     self._prepared.text,
+                    new=True,
                 )
             except _FormError as err:
                 errors[err.field] = err.key
@@ -291,13 +294,20 @@ def _settings(user_input: dict[str, Any], source_url: str | None) -> dict[str, o
 
 
 async def _async_save(
-    manager: PatchManager, name: str, updates: dict[str, object | None], diff: str | None
+    manager: PatchManager,
+    name: str,
+    updates: dict[str, object | None],
+    diff: str | None,
+    *,
+    new: bool = False,
 ) -> None:
     versions = updates[CONF_VERSIONS]
     if not isinstance(versions, str) or not patchset.valid_versions(versions):
         raise _FormError("invalid_versions", CONF_VERSIONS)
     try:
-        await manager.async_save_set(name, updates, diff)
+        await manager.async_save_set(name, updates, diff, new=new)
+    except NameTaken as err:
+        raise _FormError("name_exists") from err
     except DiffDoesNotApply as err:
         raise _FormError("does_not_apply", detail=str(err)) from err
     except HomeAssistantError as err:

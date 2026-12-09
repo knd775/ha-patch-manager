@@ -6,7 +6,7 @@ from homeassistant.config_entries import SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 import yaml
 
@@ -295,3 +295,30 @@ async def test_deleting_the_integration_leaves_ui_sets_alone(
 
     assert (config_dir / "patches" / "owner_uuid" / "patch.yaml").exists()
     assert "class DeviceUnauthorized" in config_flow_text(config_dir)
+
+
+async def test_refetching_an_unchanged_diff_leaves_the_files_alone(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    entry = await setup_entry(hass)
+    aioclient_mock.get(PR_DIFF_URL, text=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, source_url=PR_URL)
+    logbook = async_capture_events(hass, "logbook_entry")
+
+    result = await reconfigure(hass, entry, source_url=PR_URL, refetch=True)
+
+    assert result["reason"] == "reconfigure_successful"
+    assert aioclient_mock.call_count == 2
+    # Neither reverted nor re-applied, so nothing asks for a restart.
+    assert logbook == []
+
+
+async def test_empty_versions_are_refused(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    entry = await setup_entry(hass)
+    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
+
+    result = await reconfigure(hass, entry, versions=" ")
+
+    assert result["errors"] == {"versions": "invalid_versions"}

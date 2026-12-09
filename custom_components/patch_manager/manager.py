@@ -63,6 +63,7 @@ from .const import (
     UPDATE_POLL_INTERVAL,
     UPDATE_SETTLE_TIMEOUT,
 )
+from .diff import DiffError
 from .patchset import Failure, PatchSet, PatchSetError, Workspace, parse_version
 
 _LOGGER = logging.getLogger(__name__)
@@ -172,6 +173,10 @@ class DiffDoesNotApply(HomeAssistantError):
     """A replacement diff failed its dry run, so nothing was changed."""
 
 
+class NameTaken(HomeAssistantError):
+    """A new set's name is already used by a set or a leftover backup."""
+
+
 class PatchManager:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
@@ -183,9 +188,9 @@ class PatchManager:
         self.status: dict[str, SetStatus] = {}
         self._boot: _Boot = hass.data.setdefault(BOOT_KEY, _Boot())
         self._lock = asyncio.Lock()
-        # Serialises adding, editing and removing UI sets, which each span several steps
-        # that take `_lock` on their own.
-        self._sync_lock = asyncio.Lock()
+        # Serialises editing sets from the UI and the services. An edit spans several steps
+        # that each take `_lock`, and a service call between them could undo a revert.
+        self.edit_lock = asyncio.Lock()
         self._store: Store[_StoredData] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._stored = _Stored()
         self._dirty = False
@@ -296,7 +301,12 @@ class PatchManager:
         return {name: self.describe(name) for name in selected}
 
     async def async_save_set(
-        self, name: str, updates: Mapping[str, object | None], diff_text: str | None
+        self,
+        name: str,
+        updates: Mapping[str, object | None],
+        diff_text: str | None,
+        *,
+        new: bool = False,
     ) -> None:
         """Write a set from the UI, then apply it. `diff_text` None keeps the current diff.
 
@@ -304,17 +314,31 @@ class PatchManager:
         old one is reverted first.
         """
         folder = self.patches_dir / name
-        try:
-            config = await self.hass.async_add_executor_job(patchset.merge_config, folder, updates)
-            if diff_text is not None and (
-                failure := await self.hass.async_add_executor_job(
-                    patchset.dry_run, self.config_dir, config, self.backup_root / name, diff_text
+        backup_dir = self.backup_root / name
+        async with self.edit_lock:
+            try:
+                if new and (
+                    name in self.sets
+                    or await self.hass.async_add_executor_job(any_exists, folder, backup_dir)
+                ):
+                    raise NameTaken(name)
+                config = await self.hass.async_add_executor_job(
+                    patchset.merge_config, folder, updates
                 )
-            ):
-                raise DiffDoesNotApply(failure.describe())
-        except (PatchSetError, OSError) as err:
-            raise HomeAssistantError(f"{name}: {err}") from err
-        async with self._sync_lock:
+                if diff_text is not None and diff_text == await self.hass.async_add_executor_job(
+                    patchset.read_patch_file, folder
+                ):
+                    # Refetched and unchanged: re-applying would only ask for a restart.
+                    diff_text = None
+                if diff_text is not None and (
+                    failure := await self.hass.async_add_executor_job(
+                        patchset.dry_run, self.config_dir, folder, config, backup_dir, diff_text
+                    )
+                ):
+                    raise DiffDoesNotApply(failure.describe())
+            except (PatchSetError, DiffError, OSError) as err:
+                raise HomeAssistantError(f"{name}: {err}") from err
+
             if diff_text is not None and name in self.sets:
                 await self.async_revert([name], skip_unrevertible=True)
             try:
@@ -322,6 +346,8 @@ class PatchManager:
                     patchset.write_set_files, folder, config, diff_text
                 )
             except OSError as err:
+                # The old files are still in place; put back what the revert undid.
+                await self.async_apply([name])
                 raise HomeAssistantError(f"{name}: {err}") from err
             await self.async_reload()
             if diff_text is not None:
@@ -334,9 +360,12 @@ class PatchManager:
         """Revert a set and delete its folder and backup. Raises if it can't be reverted."""
         if name in self.sets:
             await self.async_revert([name], skip_unrevertible=True)
-        await self.hass.async_add_executor_job(
-            patchset.delete_set_files, self.patches_dir / name, self.backup_root / name
-        )
+        try:
+            await self.hass.async_add_executor_job(
+                patchset.delete_set_files, self.patches_dir / name, self.backup_root / name
+            )
+        except OSError as err:
+            raise HomeAssistantError(f"{name}: {err}") from err
         self._stored.reverted.pop(name, None)
         self._stored.auto_restart.pop(name, None)
         self._dirty = True
@@ -347,7 +376,7 @@ class PatchManager:
 
     async def _async_sync_subentries(self) -> None:
         """Remove the sets of deleted subentries and remember the current ones."""
-        async with self._sync_lock:
+        async with self.edit_lock:
             await self._async_sync_subentries_locked()
 
     async def _async_sync_subentries_locked(self) -> None:
@@ -912,3 +941,7 @@ async def async_forget_ui_sets(hass: HomeAssistant) -> None:
         stored = _Stored.from_storage(data)
         stored.managed = []
         await store.async_save(stored.to_storage())
+
+
+def any_exists(*paths: Path) -> bool:
+    return any(path.exists() for path in paths)

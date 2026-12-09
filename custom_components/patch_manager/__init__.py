@@ -77,19 +77,23 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def check(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return {"sets": await manager.async_check(names)}
+        async with manager.edit_lock:
+            return {"sets": await manager.async_check(names)}
 
     async def apply(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return {"sets": await manager.async_apply(names)}
+        async with manager.edit_lock:
+            return {"sets": await manager.async_apply(names)}
 
     async def revert(call: ServiceCall) -> ServiceResponse:
         manager, names = manager_and_names(call)
-        return {"sets": await manager.async_revert(names)}
+        async with manager.edit_lock:
+            return {"sets": await manager.async_revert(names)}
 
     async def reload(call: ServiceCall) -> None:
         manager, _ = manager_and_names(call)
-        await manager.async_reload()
+        async with manager.edit_lock:
+            await manager.async_reload()
 
     # Admin only: these rewrite integration code and can restart Home Assistant.
     for name, handler in ((SERVICE_CHECK, check), (SERVICE_APPLY, apply), (SERVICE_REVERT, revert)):

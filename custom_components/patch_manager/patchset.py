@@ -200,6 +200,9 @@ def valid_name(name: str) -> bool:
 
 
 def valid_versions(value: str) -> bool:
+    # An empty specifier matches every version, which defeats the version gate.
+    if not value.strip():
+        return False
     try:
         _specifier(value)
     except probatio.Invalid:
@@ -313,14 +316,21 @@ def write_set_files(folder: Path, config: Mapping[str, object], diff_text: str |
     _atomic_write(folder / CONFIG_FILE, text.encode("utf-8"))
 
 
+def read_patch_file(folder: Path) -> str | None:
+    try:
+        return (folder / PATCH_FILE).read_bytes().decode(_ENCODING, _ERRORS)
+    except FileNotFoundError:
+        return None
+
+
 def dry_run(
-    config_dir: Path, config: Mapping[str, object], backup_dir: Path, text: str
+    config_dir: Path, folder: Path, config: Mapping[str, object], backup_dir: Path, text: str
 ) -> Failure | None:
     """Check a replacement diff before anything is written or reverted.
 
-    It's checked against the files as they'd be once this set's current patch is reverted,
-    using its backup. Returns None if it applies, or if the installed version isn't covered
-    (that set is then skipped, which isn't an error).
+    The set's other diffs are checked along with it, against the files as they'd be once
+    the set's current patch is reverted, using its backup. Returns None if it applies, or
+    if the installed version isn't covered (that set is then skipped, which isn't an error).
     """
     conf = CONFIG_SCHEMA(dict(config))
     workspace = Workspace(config_dir, conf["target"])
@@ -338,10 +348,16 @@ def dry_run(
         return (backup_dir / BACKUP_FILES / rel).read_bytes().decode(_ENCODING, _ERRORS)
 
     data = text.encode(_ENCODING, _ERRORS)
+    others = [
+        _load_diff(path, conf["target"])
+        for path in sorted(folder.glob("*.diff"))
+        if path.name != PATCH_FILE
+    ]
     diff = DiffFile(
         PATCH_FILE, hashlib.sha256(data).hexdigest(), _parse_for_target(text, conf["target"])
     )
-    return evaluate([diff], read).failure
+    # Loading applies a folder's diffs in filename order.
+    return evaluate(sorted([*others, diff], key=lambda d: d.name), read).failure
 
 
 def delete_set_files(folder: Path, backup_dir: Path) -> None:
