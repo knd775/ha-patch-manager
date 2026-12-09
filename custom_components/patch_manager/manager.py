@@ -61,7 +61,10 @@ _LOGGER = logging.getLogger(__name__)
 # the right scope for anything that should last exactly one boot.
 BOOT_KEY = f"{DOMAIN}_boot"
 
-_RELEASE_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/")
+# The Marketplace's release_url is .../releases/tag/<version>, or the bare repository URL
+# for repositories without releases.
+_RELEASE_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)")
+MARKETPLACE_DOMAIN = "marketplace"
 
 # Values in _Boot.restarts. A "scheduled" set is covered by a restart already requested.
 _SCHEDULED = "scheduled"
@@ -161,7 +164,7 @@ class PatchManager:
                     self._dirty |= self._stored.auto_restart.pop(name, None) is not None
             await self._async_finish(selected, wrote)
 
-        # HACS may set up after this integration, so its entities are looked up once
+        # The Marketplace may set up after this integration, so its entities are looked up once
         # Home Assistant has started.
         self.entry.async_on_unload(async_at_started(self.hass, self._async_on_started))
 
@@ -418,7 +421,7 @@ class PatchManager:
             if entity_id:
                 self._watched.setdefault(entity_id, []).append(name)
             else:
-                _LOGGER.debug("No HACS update entity found for %s", ps.config.target)
+                _LOGGER.debug("No Marketplace update entity found for %s", ps.config.target)
             self._publish(name)
         if not self._watched:
             return
@@ -435,18 +438,21 @@ class PatchManager:
             self._unsub_tracking = None
 
     def _discover_update_entity(self, target: str) -> str | None:
-        """Find HACS's update entity for an integration domain.
+        """Find the Marketplace's update entity for an integration domain.
 
-        HACS keys update entities by GitHub repository id and doesn't expose the
-        integration domain on them, so this reads HACS's repository list. That's internal
-        to HACS; when it changes, set `update_entity` in patch.yaml instead.
+        The Marketplace keys update entities by GitHub repository id and doesn't expose
+        the integration domain on them, so this reads its repository list. That list is
+        internal to the Marketplace; when it changes, set `update_entity` in patch.yaml.
         """
-        hacs = self.hass.data.get("hacs")
-        repositories = getattr(getattr(hacs, "repositories", None), "list_all", None) or []
-        for repository in repositories:
-            data = getattr(repository, "data", None)
-            if getattr(data, "domain", None) == target and getattr(data, "id", None):
-                return er.async_get(self.hass).async_get_entity_id("update", "hacs", str(data.id))
+        for entry in self.hass.config_entries.async_loaded_entries(MARKETPLACE_DOMAIN):
+            marketplace = getattr(entry, "runtime_data", None)
+            repositories = getattr(getattr(marketplace, "repositories", None), "list_all", None)
+            for repository in repositories or []:
+                data = getattr(repository, "data", None)
+                if getattr(data, "domain", None) == target and getattr(data, "id", None):
+                    return er.async_get(self.hass).async_get_entity_id(
+                        "update", MARKETPLACE_DOMAIN, str(data.id)
+                    )
         return None
 
     @callback
@@ -473,7 +479,7 @@ class PatchManager:
             self._spawn(self._async_preflight(names, latest, release_url), f"preflight {latest}")
 
     async def _async_after_update(self, names: list[str], installed: str) -> None:
-        """Wait for HACS's write to land (manifest matches), then check and apply."""
+        """Wait for the Marketplace's write to land (manifest matches), then check and apply."""
         names = [n for n in names if n in self.sets]
         configs = [self.sets[n].config for n in names]
         targets = {config.target for config in configs if config}
@@ -491,7 +497,7 @@ class PatchManager:
         while True:
             try:
                 on_disk = await self.hass.async_add_executor_job(workspace.manifest_version)
-            except (PatchSetError, OSError):
+            except PatchSetError, OSError:
                 return  # the run that follows reports it
             if same_version(on_disk, installed):
                 return
@@ -508,7 +514,7 @@ class PatchManager:
     async def _async_preflight(
         self, names: list[str], version: str, release_url: str | None
     ) -> None:
-        """Dry-run sets against the source of a release HACS is offering.
+        """Dry-run sets against the source of a release the Marketplace is offering.
 
         Sets that share a repository share one download. A set whose diffs haven't changed
         since it was last tested against this version isn't tested again.
@@ -546,7 +552,7 @@ class PatchManager:
                 self._publish(name)
 
     def _still_offered(self, name: str, version: str) -> bool:
-        """False once HACS offers something newer than the release a pre-flight tested."""
+        """False once the Marketplace offers something newer than the release just tested."""
         entity_id = self.status[name].update_entity
         state = self.hass.states.get(entity_id) if entity_id else None
         return state is not None and state.attributes.get("latest_version") == version
@@ -711,7 +717,7 @@ def _revert_blocker(
 
 
 def same_version(a: str | None, b: str | None) -> bool:
-    """Compare a HACS version (often a tag like "v0.41.0") with a manifest version.
+    """Compare a Marketplace version (often a tag like "v0.41.0") with a manifest version.
 
     PEP 440 already ignores a leading "v"; the string fallback covers versions that
     aren't PEP 440 at all.

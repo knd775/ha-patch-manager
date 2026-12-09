@@ -48,8 +48,8 @@ ISSUES: Final = (
     ISSUE_RESTART_LOOP,
 )
 
-# After HACS reports a new installed_version, how long to wait for the manifest on disk to
-# catch up before giving up.
+# After the Marketplace reports a new installed_version, how long to wait for the manifest
+# on disk to catch up before giving up.
 UPDATE_SETTLE_TIMEOUT: Final = 300
 UPDATE_POLL_INTERVAL: Final = 2
 

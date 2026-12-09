@@ -53,7 +53,7 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Required("versions"): _specifier,
         vol.Optional("description", default=""): str,
         vol.Optional("auto_restart", default=False): bool,
-        # Overrides for when the HACS update entity or GitHub repository can't be
+        # Overrides for when the Marketplace update entity or GitHub repository can't be
         # discovered automatically.
         vol.Optional("update_entity"): vol.All(str, vol.Match(r"^update\.[a-z0-9_]+$")),
         vol.Optional("repository"): vol.All(str, vol.Match(_REPOSITORY)),
@@ -217,7 +217,7 @@ def manifest_version_from(text: str | None) -> str | None:
         return None
     try:
         version = json.loads(text).get("version")
-    except (ValueError, AttributeError):
+    except ValueError, AttributeError:
         return None
     return str(version) if version is not None else None
 
@@ -456,7 +456,7 @@ def backup_info(config_dir: Path, backup_dir: Path) -> BackupInfo | None:
         return None
     try:
         installed = Workspace(config_dir, target).manifest_version()
-    except (PathRefused, OSError):
+    except PathRefused, OSError:
         installed = None
     return BackupInfo(
         target=target,
@@ -469,7 +469,7 @@ def backup_info(config_dir: Path, backup_dir: Path) -> BackupInfo | None:
 def _read_backup_meta(backup_dir: Path) -> dict | None:
     try:
         meta = json.loads((backup_dir / BACKUP_META).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
         return None

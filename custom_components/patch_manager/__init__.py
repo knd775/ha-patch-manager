@@ -1,4 +1,4 @@
-"""Patch Manager: keep local diffs applied to HACS-installed integrations."""
+"""Patch Manager: keep local diffs applied to integrations installed from the Marketplace."""
 
 from __future__ import annotations
 

@@ -10,6 +10,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -74,14 +75,18 @@ def target_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def set_update_entity(hass: HomeAssistant, installed: str, latest: str) -> None:
+def set_update_entity(
+    hass: HomeAssistant, installed: str, latest: str, release_url: str | None = None
+) -> None:
+    """Mimic the Marketplace's update entity for LocalThings."""
     hass.states.async_set(
         UPDATE_ENTITY,
         "on" if installed != latest else "off",
         {
             "installed_version": installed,
             "latest_version": latest,
-            "release_url": f"https://github.com/mbillow/localthings/releases/{latest}",
+            "release_url": release_url
+            or f"https://github.com/mbillow/localthings/releases/tag/{latest}",
         },
     )
 
@@ -298,7 +303,7 @@ async def test_restart_loop_guard_resets_after_a_clean_boot(
     assert len(restarts) == 2
 
 
-async def test_hacs_update_triggers_reapply(
+async def test_marketplace_update_triggers_reapply(
     hass: HomeAssistant, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(manager_module, "UPDATE_POLL_INTERVAL", 0.01)
@@ -309,7 +314,7 @@ async def test_hacs_update_triggers_reapply(
     assert patched(config_dir)
     assert hass.states.get(SENSOR).attributes["update_entity"] == UPDATE_ENTITY
 
-    # HACS reports the new version before its files are all on disk.
+    # The Marketplace reports the new version before its files are all on disk.
     set_update_entity(hass, "v0.42.0", "v0.42.0")
     await asyncio.sleep(0.05)
     assert hass.states.get(SENSOR).attributes["target_version"] == "0.41.0"
@@ -324,7 +329,7 @@ async def test_hacs_update_triggers_reapply(
     assert state.attributes["last_action"] == "apply"
 
 
-async def test_hacs_update_to_broken_version(
+async def test_marketplace_update_to_broken_version(
     hass: HomeAssistant, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(manager_module, "UPDATE_POLL_INTERVAL", 0.01)
@@ -464,6 +469,24 @@ async def test_preflight_at_startup_when_update_already_offered(
     assert hass.states.get(SENSOR).state == "will_break"
 
 
+async def test_preflight_for_a_repository_without_releases(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "abc1234", "abc1234")
+    await setup_entry(hass)
+    aioclient_mock.get(
+        "https://github.com/mbillow/localthings/archive/def5678.tar.gz",
+        content=release_tarball("v0.40.0", "0.42.0"),
+    )
+
+    # Without releases the version is a commit and release_url is the bare repository.
+    set_update_entity(hass, "abc1234", "def5678", "https://github.com/mbillow/localthings")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).state == "will_break"
+
+
 async def test_preflight_download_error_is_unknown(
     hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
 ) -> None:
@@ -480,16 +503,20 @@ async def test_preflight_download_error_is_unknown(
     assert state.attributes["preflight"]["result"] == "unknown"
 
 
-async def test_discovers_hacs_update_entity(hass: HomeAssistant, config_dir: Path) -> None:
+async def test_discovers_marketplace_update_entity(hass: HomeAssistant, config_dir: Path) -> None:
     install_localthings(config_dir)
     write_patch_set(config_dir)
     registry = er.async_get(hass)
-    entity = registry.async_get_or_create("update", "hacs", "123456", suggested_object_id="lt")
-    hass.data["hacs"] = SimpleNamespace(
+    entity = registry.async_get_or_create(
+        "update", "marketplace", "123456", suggested_object_id="lt"
+    )
+    marketplace = MockConfigEntry(domain="marketplace", state=ConfigEntryState.LOADED)
+    marketplace.add_to_hass(hass)
+    marketplace.runtime_data = SimpleNamespace(
         repositories=SimpleNamespace(
             list_all=[
-                SimpleNamespace(data=SimpleNamespace(domain="other", id=1)),
-                SimpleNamespace(data=SimpleNamespace(domain="localthings", id=123456)),
+                SimpleNamespace(data=SimpleNamespace(domain="other", id="1")),
+                SimpleNamespace(data=SimpleNamespace(domain="localthings", id="123456")),
             ]
         )
     )

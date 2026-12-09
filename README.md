@@ -2,8 +2,8 @@
 
 # Patch Manager
 
-A Home Assistant custom integration that keeps local patches applied to HACS-installed custom
-integrations. HACS overwrites your edits on every update. Patch Manager re-applies them from
+A Home Assistant custom integration that keeps local patches applied to custom integrations
+installed from the Marketplace. The Marketplace overwrites your edits on every update. Patch Manager re-applies them from
 unified diffs, and when an update breaks a diff it stops, writes nothing, and raises a repair
 issue that names the failing hunk.
 
@@ -12,7 +12,10 @@ are out of scope; [amitfin/patch](https://github.com/amitfin/patch) covers those
 
 ## Install
 
-1. Add this repository to HACS as a custom repository (category: Integration) and install it.
+Requires Home Assistant 2026.11 or newer, which has the Marketplace built in.
+
+1. In Settings → Marketplace, add this repository as a custom repository (category:
+   Integration) and install it.
 2. Restart Home Assistant.
 3. Settings → Devices & services → Add integration → Patch Manager. There are no options.
 
@@ -64,18 +67,18 @@ changes and binary diffs rather than half-applying them. A diff may edit the tar
 ## When it runs
 
 - **Startup.** Every set is checked and pending ones are applied.
-- **After a HACS update.** When the target's `update.*` entity reports a new `installed_version`,
+- **After a Marketplace update.** When the target's `update.*` entity reports a new `installed_version`,
   Patch Manager waits until `manifest.json` on disk shows that version (up to 5 minutes), then
   applies.
-- **Before a HACS update.** When `latest_version` changes, Patch Manager downloads that
+- **Before a Marketplace update.** When `latest_version` changes, Patch Manager downloads that
   release's source archive from GitHub, dry-runs the set against it in memory, and records
   `will_apply` or `will_break`. A `will_break` result sets the sensor to `will_break` and raises
   a repair issue before you click Update.
 - **On demand,** through the services below.
 
-HACS doesn't put the integration domain on its update entities, so Patch Manager finds the
-entity by reading HACS's repository list. That list is HACS-internal. If discovery stops
-working, set `update_entity` in `patch.yaml`.
+The Marketplace doesn't put the integration domain on its update entities, so Patch Manager
+finds the entity by reading the Marketplace's repository list, which is internal to it. If
+discovery stops working, set `update_entity` in `patch.yaml`.
 
 ## Restarts
 
@@ -120,7 +123,7 @@ Revert rules:
   the older backup would drop the newer changes.
 - If the target was updated since a set was applied, there is nothing to restore and revert
   refuses.
-- A reverted set stays reverted across restarts, so startup and HACS-update triggers leave it
+- A reverted set stays reverted across restarts, so startup and Marketplace-update triggers leave it
   alone. It comes back when you call `apply` or when the target's version changes.
 
 ## Diagnostics

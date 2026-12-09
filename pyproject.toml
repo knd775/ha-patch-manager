@@ -1,7 +1,7 @@
 [project]
 name = "ha-patch-manager"
 version = "0.1.0"
-description = "Home Assistant custom integration that re-applies unified diffs to HACS-installed integrations"
+description = "Home Assistant custom integration that re-applies unified diffs to integrations installed from the Marketplace"
 requires-python = ">=3.14.2"
 
 [dependency-groups]
@@ -19,8 +19,7 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
-# HACS users may run an older Home Assistant on Python 3.13.
-target-version = "py313"
+target-version = "py314"
 line-length = 100
 # Vendored upstream sources; the tests depend on them byte for byte.
 extend-exclude = ["tests/fixtures"]
