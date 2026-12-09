@@ -1,5 +1,6 @@
 """Shared helpers for building config directories and release archives in tests."""
 
+import difflib
 import io
 import json
 from pathlib import Path
@@ -9,11 +10,33 @@ import tarfile
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers.issue_registry import IssueEntry
 from homeassistant.util.json import JsonValueType
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.patch_manager.const import DOMAIN
 
 FIXTURES = Path(__file__).parent / "fixtures" / "localthings"
 OWNER_UUID_DIFF = FIXTURES / "0001-owner-uuid.diff"
 CONFIG_FLOW = "custom_components/localthings/config_flow.py"
 MANIFEST = "custom_components/localthings/manifest.json"
+
+
+async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
+    entry = MockConfigEntry(domain=DOMAIN, title="Patch Manager")
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def unified(before: str, after: str) -> str:
+    """A diff of LocalThings' config_flow.py, as `diff -u` writes it."""
+    lines = difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        f"a/{CONFIG_FLOW}",
+        f"b/{CONFIG_FLOW}",
+    )
+    return "".join(lines)
 
 
 def state_of(hass: HomeAssistant, entity_id: str) -> State:

@@ -32,6 +32,13 @@ SERVICE_REVERT: Final = "revert"
 SERVICE_RELOAD: Final = "reload"
 ATTR_NAME: Final = "name"
 
+SUBENTRY_PATCH_SET: Final = "patch_set"
+CONF_SOURCE_URL: Final = "source_url"
+CONF_DIFF: Final = "diff"
+CONF_REFETCH: Final = "refetch"
+CONF_VERSIONS: Final = "versions"
+CONF_AUTO_RESTART: Final = "auto_restart"
+
 SIGNAL_SETS_CHANGED: Final = f"{DOMAIN}_sets_changed"
 SIGNAL_STATUS_UPDATED: Final = f"{DOMAIN}_status_updated"
 
@@ -56,3 +63,6 @@ UPDATE_POLL_INTERVAL: Final = 2
 
 PREFLIGHT_MAX_BYTES: Final = 50 * 1024 * 1024
 PREFLIGHT_TIMEOUT: Final = 60
+
+FETCH_MAX_BYTES: Final = 5 * 1024 * 1024
+FETCH_TIMEOUT: Final = 30

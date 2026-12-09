@@ -17,9 +17,34 @@ Requires Home Assistant 2026.11 or newer, which has the Marketplace built in.
 1. In Settings → Marketplace, add this repository as a custom repository (category:
    Integration) and install it.
 2. Restart Home Assistant.
-3. Settings → Devices & services → Add integration → Patch Manager. There are no options.
+3. Settings → Devices & services → Add integration → Patch Manager.
 
-## Patch sets
+## Adding a patch set
+
+On the Patch Manager integration page, choose **Add patch set**. Pick the integration to patch,
+then either give a link or paste a diff.
+
+- **A link** can be a GitHub pull request, commit or compare page, or any URL that serves a
+  unified diff. For GitHub pages the `.diff` URL is fetched for you. The link is saved with the
+  set but never fetched again on its own: to pick up upstream changes, open the set, choose
+  **Reconfigure** and tick **Fetch the link again**.
+- **Only files under `custom_components/<target>/` are kept.** Changes to tests, docs or CI in
+  the same pull request are dropped, and the next step lists what was left out.
+- **Versions** defaults to the installed version, `==<version>`. Widen it if the diff applies to
+  more releases.
+
+The set is applied when you save it. Replacing a set's diff reverts the old one first, then
+applies the new one. A new diff is dry-run against the installed version first, and refused with
+nothing changed if it doesn't apply. Editing only the settings of a set you reverted leaves it
+reverted. Pasting a diff into an existing set clears its link, so a later refetch can't
+overwrite it. Deleting the set reverts it and removes its folder; if it can't be reverted
+(for example because a newer set changes the same files), the folder stays and a warning is
+logged.
+
+Sets added this way are written to `/config/patches/` like the ones below, so you can still edit
+them by hand.
+
+## Patch sets on disk
 
 Each folder under `/config/patches/` with a `patch.yaml` is one patch set:
 
@@ -37,6 +62,8 @@ auto_restart: false          # restart Home Assistant after a successful apply
 # Optional overrides when discovery doesn't work:
 # update_entity: update.localthings_update
 # repository: mbillow/localthings
+# Set by the UI for sets added from a link; only fetched when you ask:
+# source_url: https://github.com/mbillow/localthings/pull/7
 ```
 
 The `*.diff` files are ordinary `git diff` output with paths relative to `/config`, applied with

@@ -23,7 +23,7 @@ from .const import (
     SERVICE_RELOAD,
     SERVICE_REVERT,
 )
-from .manager import PatchManager
+from .manager import PatchManager, async_forget_ui_sets
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -53,6 +53,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: PatchManagerConfigEntry)
 async def async_unload_entry(hass: HomeAssistant, entry: PatchManagerConfigEntry) -> bool:
     await entry.runtime_data.async_unload()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: PatchManagerConfigEntry) -> None:
+    await async_forget_ui_sets(hass)
 
 
 @callback

@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_LOGBOOK_ENTRY
+from homeassistant.const import CONF_NAME, EVENT_LOGBOOK_ENTRY
 from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
@@ -59,6 +59,7 @@ from .const import (
     STATE_WILL_BREAK,
     STORAGE_KEY,
     STORAGE_VERSION,
+    SUBENTRY_PATCH_SET,
     UPDATE_POLL_INTERVAL,
     UPDATE_SETTLE_TIMEOUT,
 )
@@ -126,6 +127,7 @@ class SetStatus:
 class _StoredData(TypedDict):
     auto_restart: dict[str, str]
     reverted: dict[str, str | None]
+    managed: list[str]
 
 
 @dataclass
@@ -134,12 +136,16 @@ class _Stored:
     auto_restart: dict[str, str] = field(default_factory=dict)
     # set name -> target version it was reverted on; automatic applies skip it until then
     reverted: dict[str, str | None] = field(default_factory=dict)
+    # Names of the sets added from the UI. Kept here so a subentry removed while the
+    # integration wasn't loaded is still cleaned up on the next start.
+    managed: list[str] = field(default_factory=list)
 
     @classmethod
     def from_storage(cls, data: Mapping[str, object]) -> _Stored:
         """Keep only well-formed entries; the file is plain JSON anyone could have edited."""
         auto_restart = data.get("auto_restart")
         reverted = data.get("reverted")
+        managed = data.get("managed")
         return cls(
             auto_restart={
                 k: v
@@ -151,10 +157,19 @@ class _Stored:
                 for k, v in (reverted.items() if isinstance(reverted, dict) else [])
                 if isinstance(k, str) and (v is None or isinstance(v, str))
             },
+            managed=[n for n in managed if isinstance(n, str)] if isinstance(managed, list) else [],
         )
 
     def to_storage(self) -> _StoredData:
-        return {"auto_restart": dict(self.auto_restart), "reverted": dict(self.reverted)}
+        return {
+            "auto_restart": dict(self.auto_restart),
+            "reverted": dict(self.reverted),
+            "managed": list(self.managed),
+        }
+
+
+class DiffDoesNotApply(HomeAssistantError):
+    """A replacement diff failed its dry run, so nothing was changed."""
 
 
 class PatchManager:
@@ -168,6 +183,9 @@ class PatchManager:
         self.status: dict[str, SetStatus] = {}
         self._boot: _Boot = hass.data.setdefault(BOOT_KEY, _Boot())
         self._lock = asyncio.Lock()
+        # Serialises adding, editing and removing UI sets, which each span several steps
+        # that take `_lock` on their own.
+        self._sync_lock = asyncio.Lock()
         self._store: Store[_StoredData] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._stored = _Stored()
         self._dirty = False
@@ -185,6 +203,8 @@ class PatchManager:
                 if domain == DOMAIN:
                     ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         await self._async_load_sets()
+        await self._async_sync_subentries()
+        self.entry.async_on_unload(self.entry.add_update_listener(self._async_entry_updated))
 
     async def async_start(self) -> None:
         """Apply pending sets and start watching for updates. Runs after sensors exist."""
@@ -230,8 +250,10 @@ class PatchManager:
         self._attach_update_entities()
         await self._async_run(None, write=False)
 
-    async def async_revert(self, names: Iterable[str] | None) -> JsonObjectType:
-        """Restore backups. Without names, sets that have nothing to revert are skipped."""
+    async def async_revert(
+        self, names: Iterable[str] | None, *, skip_unrevertible: bool = False
+    ) -> JsonObjectType:
+        """Restore backups. Named sets with nothing to revert are an error unless skipped."""
         errors: list[str] = []
         async with self._lock:
             selected = self._select(names)
@@ -247,7 +269,7 @@ class PatchManager:
             for name in ordered:
                 backup = backups.get(name)
                 if backup is None or not backup.restorable:
-                    if names is not None:
+                    if names is not None and not skip_unrevertible:
                         errors.append(f"{name}: {self._why_not_revertible(name, backup)}")
                     continue
                 if blocker := _revert_blocker(name, backups, reverted):
@@ -272,6 +294,80 @@ class PatchManager:
         if errors:
             raise HomeAssistantError("; ".join(errors))
         return {name: self.describe(name) for name in selected}
+
+    async def async_save_set(
+        self, name: str, updates: Mapping[str, object | None], diff_text: str | None
+    ) -> None:
+        """Write a set from the UI, then apply it. `diff_text` None keeps the current diff.
+
+        A replaced diff can't be checked against files the old one already changed, so the
+        old one is reverted first.
+        """
+        folder = self.patches_dir / name
+        try:
+            config = await self.hass.async_add_executor_job(patchset.merge_config, folder, updates)
+            if diff_text is not None and (
+                failure := await self.hass.async_add_executor_job(
+                    patchset.dry_run, self.config_dir, config, self.backup_root / name, diff_text
+                )
+            ):
+                raise DiffDoesNotApply(failure.describe())
+        except (PatchSetError, OSError) as err:
+            raise HomeAssistantError(f"{name}: {err}") from err
+        async with self._sync_lock:
+            if diff_text is not None and name in self.sets:
+                await self.async_revert([name], skip_unrevertible=True)
+            try:
+                await self.hass.async_add_executor_job(
+                    patchset.write_set_files, folder, config, diff_text
+                )
+            except OSError as err:
+                raise HomeAssistantError(f"{name}: {err}") from err
+            await self.async_reload()
+            if diff_text is not None:
+                # A new diff is an explicit request to apply, so it lifts a revert hold.
+                await self.async_apply([name])
+            else:
+                await self._async_run([name], write=True)
+
+    async def async_remove_set(self, name: str) -> None:
+        """Revert a set and delete its folder and backup. Raises if it can't be reverted."""
+        if name in self.sets:
+            await self.async_revert([name], skip_unrevertible=True)
+        await self.hass.async_add_executor_job(
+            patchset.delete_set_files, self.patches_dir / name, self.backup_root / name
+        )
+        self._stored.reverted.pop(name, None)
+        self._stored.auto_restart.pop(name, None)
+        self._dirty = True
+        await self.async_reload()
+
+    async def _async_entry_updated(self, _hass: HomeAssistant, _entry: ConfigEntry) -> None:
+        await self._async_sync_subentries()
+
+    async def _async_sync_subentries(self) -> None:
+        """Remove the sets of deleted subentries and remember the current ones."""
+        async with self._sync_lock:
+            await self._async_sync_subentries_locked()
+
+    async def _async_sync_subentries_locked(self) -> None:
+        current = sorted(
+            name
+            for subentry in self.entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_PATCH_SET
+            and isinstance(name := subentry.data.get(CONF_NAME), str)
+        )
+        for name in self._stored.managed:
+            if name in current:
+                continue
+            try:
+                await self.async_remove_set(name)
+            except HomeAssistantError as err:
+                # The folder stays, so the set carries on as one managed by hand.
+                _LOGGER.warning("Kept patch set %s after it was removed: %s", name, err)
+        if current != self._stored.managed:
+            self._stored.managed = current
+            await self._store.async_save(self._stored.to_storage())
 
     def _read_backups(self) -> dict[str, patchset.BackupInfo]:
         """Backups of every known set, keyed by set name. Runs in the executor."""
@@ -613,7 +709,9 @@ class PatchManager:
             return unknown("GitHub repository unknown")
         url = f"https://github.com/{repository}/archive/{quote(version, safe='')}.tar.gz"
         try:
-            data = await self._async_download(url)
+            data = await async_download(
+                self.hass, url, max_bytes=PREFLIGHT_MAX_BYTES, seconds=PREFLIGHT_TIMEOUT
+            )
             return {
                 ps.name: await self.hass.async_add_executor_job(
                     _preflight_from_tarball, ps, data, version
@@ -623,18 +721,6 @@ class PatchManager:
         except (aiohttp.ClientError, TimeoutError, PatchSetError) as err:
             _LOGGER.warning("Pre-flight against %s %s failed: %s", repository, version, err)
             return unknown(str(err))
-
-    async def _async_download(self, url: str) -> bytearray:
-        session = async_get_clientsession(self.hass)
-        timeout = aiohttp.ClientTimeout(total=PREFLIGHT_TIMEOUT)
-        async with session.get(url, timeout=timeout) as response:
-            response.raise_for_status()
-            data = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                data += chunk
-                if len(data) > PREFLIGHT_MAX_BYTES:
-                    raise PatchSetError(f"release archive larger than {PREFLIGHT_MAX_BYTES} bytes")
-            return data
 
     def describe(self, name: str) -> JsonObjectType:
         """One view of a set, shared by the sensor, service responses and diagnostics."""
@@ -792,7 +878,7 @@ def same_version(a: str | None, b: str | None) -> bool:
     return a.removeprefix("v") == b.removeprefix("v")
 
 
-def _preflight_from_tarball(ps: PatchSet, data: bytearray, version: str) -> Preflight:
+def _preflight_from_tarball(ps: PatchSet, data: bytes, version: str) -> Preflight:
     files = patchset.read_tarball(data, patchset.preflight_paths(ps))
     result = patchset.preflight(ps, files)
     if result.state == "failed":
@@ -800,3 +886,29 @@ def _preflight_from_tarball(ps: PatchSet, data: bytearray, version: str) -> Pref
             version, PREFLIGHT_WILL_BREAK, ps.fingerprint, result.message, result.failure
         )
     return Preflight(version, PREFLIGHT_WILL_APPLY, ps.fingerprint, result.message)
+
+
+async def async_download(hass: HomeAssistant, url: str, *, max_bytes: int, seconds: int) -> bytes:
+    """GET a URL into memory. Raises PatchSetError past `max_bytes`, aiohttp errors otherwise."""
+    session = async_get_clientsession(hass)
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=seconds)) as response:
+        response.raise_for_status()
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            data += chunk
+            if len(data) > max_bytes:
+                raise PatchSetError(f"larger than {max_bytes // (1024 * 1024)} MB")
+        return bytes(data)
+
+
+async def async_forget_ui_sets(hass: HomeAssistant) -> None:
+    """Drop the record of UI sets when the config entry is deleted.
+
+    Their folders stay. Without this, adding Patch Manager again would treat them as sets
+    whose subentries had been removed, and revert and delete them.
+    """
+    store: Store[_StoredData] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+    if (data := await store.async_load()) is not None:
+        stored = _Stored.from_storage(data)
+        stored.managed = []
+        await store.async_save(stored.to_storage())

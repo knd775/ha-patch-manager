@@ -4,7 +4,7 @@ Everything here is synchronous and free of Home Assistant imports; the integrati
 in the executor.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -23,7 +23,7 @@ from packaging.version import InvalidVersion, Version
 import probatio
 import yaml
 
-from .diff import DiffError, FilePatch, HunkMismatch, apply_file_patch, parse_diff
+from .diff import DiffError, FilePatch, HunkMismatch, apply_file_patch, parse_diff, split_lines
 
 # Files are decoded this way so that any byte sequence round-trips unchanged.
 _ENCODING = "utf-8"
@@ -34,6 +34,8 @@ _DOMAIN = re.compile(r"^[a-z0-9_]+$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 CONFIG_FILE = "patch.yaml"
+# The diff a set added from the UI keeps; other *.diff files in its folder are left alone.
+PATCH_FILE = "patch.diff"
 BACKUP_META = "meta.json"
 BACKUP_FILES = "files"
 
@@ -57,6 +59,8 @@ CONFIG_SCHEMA = probatio.Schema(
             str, probatio.Match(r"^update\.[a-z0-9_]+$")
         ),
         probatio.Optional("repository"): probatio.All(str, probatio.Match(_REPOSITORY)),
+        # Where the diff was fetched from. Only read when refetching, which is always manual.
+        probatio.Optional("source_url"): probatio.All(str, probatio.Match(r"^https?://\S+$")),
     },
     extra=probatio.PREVENT_EXTRA,
 )
@@ -89,6 +93,7 @@ class PatchSetConfig:
     auto_restart: bool = False
     update_entity: str | None = None
     repository: str | None = None
+    source_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +142,7 @@ def load_patch_set(folder: Path) -> PatchSet:
         auto_restart=conf["auto_restart"],
         update_entity=conf.get("update_entity"),
         repository=conf.get("repository"),
+        source_url=conf.get("source_url"),
     )
 
     diffs = []
@@ -153,12 +159,197 @@ def load_patch_set(folder: Path) -> PatchSet:
 
 def _load_diff(path: Path, target: str) -> DiffFile:
     data = path.read_bytes()
-    patches = tuple(parse_diff(data.decode(_ENCODING, _ERRORS)))
+    patches = _parse_for_target(data.decode(_ENCODING, _ERRORS), target)
+    return DiffFile(path.name, hashlib.sha256(data).hexdigest(), patches)
+
+
+def _parse_for_target(text: str, target: str) -> tuple[FilePatch, ...]:
+    patches = tuple(parse_diff(text))
     for patch in patches:
         for side in (patch.old_path, patch.new_path):
             if side is not None:
                 check_relative_path(side, target)
-    return DiffFile(path.name, hashlib.sha256(data).hexdigest(), patches)
+    return patches
+
+
+class NothingForTarget(PatchSetError):
+    """After dropping other files, the diff changes nothing in the target integration."""
+
+
+@dataclass(frozen=True)
+class PreparedDiff:
+    text: str
+    files: list[str]
+    dropped: list[str]
+
+
+def prepare_diff(text: str, target: str) -> PreparedDiff:
+    """Keep the parts of a diff for `target` and validate them the way loading would.
+
+    Raises NothingForTarget, or DiffError/PathRefused for a diff that can't be used.
+    """
+    text, dropped = target_sections(text, target)
+    if not text.strip():
+        raise NothingForTarget(f"nothing under custom_components/{target}/")
+    files = sorted({patch.path for patch in _parse_for_target(text, target)})
+    return PreparedDiff(text, files, dropped)
+
+
+def valid_name(name: str) -> bool:
+    return bool(_NAME.match(name))
+
+
+def valid_versions(value: str) -> bool:
+    try:
+        _specifier(value)
+    except probatio.Invalid:
+        return False
+    return True
+
+
+_GIT_HEADER = "diff --git "
+_GITHUB_CHANGE = re.compile(
+    r"^https://github\.com/([^/?#]+/[^/?#]+)/(?:pull/\d+/(?=commits/))?"
+    r"(pull/\d+|commits?/[0-9a-fA-F]{7,40}|compare/[^?#]+?)"
+    r"(?:/(?:files|commits))?/?(?:[?#].*)?$"
+)
+
+
+def github_diff_url(url: str) -> str:
+    """Turn a GitHub pull request, commit or compare page into the URL of its raw diff."""
+    url = url.strip()
+    match = _GITHUB_CHANGE.match(url)
+    if match is None or match.group(2).endswith((".diff", ".patch")):
+        return url
+    # A commit seen inside a pull request is at pull/<n>/commits/<sha>.
+    change = match.group(2).replace("commits/", "commit/", 1)
+    return f"https://github.com/{match.group(1)}/{change}.diff"
+
+
+def target_sections(text: str, target: str) -> tuple[str, list[str]]:
+    """Keep only the file sections of a git diff that touch the target integration.
+
+    Upstream changes usually also touch tests, docs or CI, which would otherwise make the
+    whole set fail to load. Returns the kept text and the paths that were dropped. Diffs
+    without git headers are returned unchanged; loading then reports any stray path.
+    """
+    lines = split_lines(text)
+    if not any(line.startswith(_GIT_HEADER) for line in lines):
+        return text, []
+    prefix = f"custom_components/{target}/"
+    kept: list[str] = []
+    dropped: list[str] = []
+    keep = False
+    for line in lines:
+        if line.startswith(_GIT_HEADER):
+            paths = line[len(_GIT_HEADER) :].rstrip("\r\n")
+            keep = paths.startswith(f"a/{prefix}") or f" b/{prefix}" in paths
+            if not keep:
+                path = paths.rsplit(" b/", 1)[-1]
+                if path not in dropped:
+                    dropped.append(path)
+        if keep:
+            kept.append(line)
+    return "".join(kept), dropped
+
+
+def installed_integrations(config_dir: Path) -> list[tuple[str, str, str | None]]:
+    """(domain, display name, version) for every custom integration except this one."""
+    found = []
+    root = config_dir / "custom_components"
+    if not root.is_dir():
+        return []
+    for folder in sorted(root.iterdir()):
+        domain = folder.name
+        if domain == "patch_manager" or not _DOMAIN.match(domain):
+            continue
+        try:
+            text = (folder / "manifest.json").read_text(encoding="utf-8")
+            manifest = json.loads(text)
+        except OSError, ValueError:
+            continue
+        name = manifest.get("name") if isinstance(manifest, dict) else None
+        label = name if isinstance(name, str) and name else domain
+        found.append((domain, label, manifest_version_from(text)))
+    return found
+
+
+def merge_config(folder: Path, updates: Mapping[str, object | None]) -> dict[str, object]:
+    """patch.yaml with `updates` merged in, validated but not written.
+
+    A None value removes the key. Keys the update doesn't mention, such as overrides added
+    by hand, are kept.
+    """
+    if not valid_name(folder.name):
+        raise PatchSetError(f"invalid patch set name: {folder.name!r}")
+    config: dict[str, object] = {}
+    try:
+        existing = yaml.safe_load((folder / CONFIG_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        existing = None
+    except (OSError, yaml.YAMLError) as err:
+        raise PatchSetError(f"{CONFIG_FILE}: {err}") from err
+    if isinstance(existing, dict):
+        config.update(existing)
+    for key, value in updates.items():
+        if value is None:
+            config.pop(key, None)
+        else:
+            config[key] = value
+    try:
+        CONFIG_SCHEMA(dict(config))
+    except probatio.Invalid as err:
+        raise PatchSetError(f"{CONFIG_FILE}: {err}") from err
+    return config
+
+
+def write_set_files(folder: Path, config: Mapping[str, object], diff_text: str | None) -> None:
+    """Write patch.yaml, from merge_config, and the set's diff when given."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if diff_text is not None:
+        _atomic_write(folder / PATCH_FILE, diff_text.encode(_ENCODING, _ERRORS))
+    # Written last: a folder only counts as a set once patch.yaml exists.
+    text = yaml.safe_dump(dict(config), sort_keys=False, allow_unicode=True)
+    _atomic_write(folder / CONFIG_FILE, text.encode("utf-8"))
+
+
+def dry_run(
+    config_dir: Path, config: Mapping[str, object], backup_dir: Path, text: str
+) -> Failure | None:
+    """Check a replacement diff before anything is written or reverted.
+
+    It's checked against the files as they'd be once this set's current patch is reverted,
+    using its backup. Returns None if it applies, or if the installed version isn't covered
+    (that set is then skipped, which isn't an error).
+    """
+    conf = CONFIG_SCHEMA(dict(config))
+    workspace = Workspace(config_dir, conf["target"])
+    installed = workspace.manifest_version()
+    if not version_allowed(installed, conf["versions"]):
+        return None
+    meta = _read_backup_meta(backup_dir)
+    existed = meta.existed if meta is not None and meta.target_version == installed else {}
+
+    def read(rel: str) -> str | None:
+        if rel not in existed:
+            return workspace.read(rel)
+        if not existed[rel]:
+            return None
+        return (backup_dir / BACKUP_FILES / rel).read_bytes().decode(_ENCODING, _ERRORS)
+
+    data = text.encode(_ENCODING, _ERRORS)
+    diff = DiffFile(
+        PATCH_FILE, hashlib.sha256(data).hexdigest(), _parse_for_target(text, conf["target"])
+    )
+    return evaluate([diff], read).failure
+
+
+def delete_set_files(folder: Path, backup_dir: Path) -> None:
+    for path in (folder, backup_dir):
+        if path.is_symlink():
+            path.unlink()
+        else:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def check_relative_path(rel: str, target: str) -> PurePosixPath:

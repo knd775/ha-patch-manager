@@ -1,7 +1,6 @@
 """Integration tests running Patch Manager inside Home Assistant."""
 
 import asyncio
-import difflib
 import json
 from pathlib import Path
 import sys
@@ -35,7 +34,9 @@ from .helpers import (
     install_localthings,
     placeholders,
     release_tarball,
+    setup_entry,
     state_of,
+    unified,
     write_patch_set,
 )
 
@@ -48,26 +49,8 @@ YAML_WITH_ENTITY = (
 )
 
 
-async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
-    entry = MockConfigEntry(domain=DOMAIN, title="Patch Manager")
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    return entry
-
-
 def patched(config_dir: Path) -> bool:
     return PATCHED_MARKER in (config_dir / CONFIG_FLOW).read_text()
-
-
-def unified(before: str, after: str) -> str:
-    lines = difflib.unified_diff(
-        before.splitlines(keepends=True),
-        after.splitlines(keepends=True),
-        f"a/{CONFIG_FLOW}",
-        f"b/{CONFIG_FLOW}",
-    )
-    return "".join(lines)
 
 
 def issue_ids(hass: HomeAssistant) -> set[str]:
