@@ -181,9 +181,7 @@ class PatchManager:
 
     async def async_apply(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
         """Apply on request, which also lifts any hold left by a revert."""
-        for name in self._select(names):
-            self._dirty |= self._stored.reverted.pop(name, None) is not None
-        return await self._async_run(names, write=True)
+        return await self._async_run(names, write=True, lift_hold=True)
 
     async def async_reload(self) -> None:
         async with self._lock:
@@ -192,14 +190,24 @@ class PatchManager:
         await self._async_run(None, write=False)
 
     async def async_revert(self, names: Iterable[str] | None) -> dict[str, dict[str, Any]]:
+        """Restore backups. Without names, sets that have nothing to revert are skipped."""
         errors = []
         async with self._lock:
             selected = self._select(names)
-            reverted = []
-            for name in selected:
+            order = list(self.sets)
+            backups = await self.hass.async_add_executor_job(
+                lambda: {n: patchset.has_backup(self.backup_root / n) for n in order}
+            )
+            reverted: list[str] = []
+            # Later sets may have been applied on top of earlier ones, so undo them first.
+            for name in sorted(selected, key=order.index, reverse=True):
                 ps = self.sets[name]
-                if ps.config is None:
-                    errors.append(f"{name}: {ps.error}")
+                if ps.config is None or not backups[name]:
+                    if names is not None:
+                        errors.append(f"{name}: {ps.error or 'no backup to restore'}")
+                    continue
+                if blocker := self._revert_blocker(name, order, backups, reverted):
+                    errors.append(f"{name}: revert {blocker} first; it changes the same files")
                     continue
                 workspace = Workspace(self.config_dir, ps.config.target)
                 try:
@@ -221,11 +229,28 @@ class PatchManager:
             raise HomeAssistantError("; ".join(errors))
         return {name: self.describe(name) for name in selected}
 
+    def _revert_blocker(
+        self, name: str, order: list[str], backups: dict[str, bool], reverted: list[str]
+    ) -> str | None:
+        """A later set, still applied, that touches the same files.
+
+        Its changes aren't in this set's backup, so restoring the backup would drop them.
+        """
+        paths = _paths(self.sets[name])
+        for other in order[order.index(name) + 1 :]:
+            if backups[other] and other not in reverted and paths & _paths(self.sets[other]):
+                return other
+        return None
+
     async def _async_run(
-        self, names: Iterable[str] | None, *, write: bool
+        self, names: Iterable[str] | None, *, write: bool, lift_hold: bool = False
     ) -> dict[str, dict[str, Any]]:
         async with self._lock:
-            selected = self._select(names)
+            # A reload may have removed sets while a background trigger was waiting.
+            selected = [n for n in self._select(names) if n in self.sets]
+            if lift_hold:
+                for name in selected:
+                    self._dirty |= self._stored.reverted.pop(name, None) is not None
             wrote = await self._async_process_all(selected, write=write)
             await self._async_finish(selected, wrote)
             return {name: self.describe(name) for name in selected}
@@ -249,7 +274,16 @@ class PatchManager:
             self.entry.async_on_unload(async_at_started(self.hass, self._async_restart))
 
     async def _async_restart(self, _hass: HomeAssistant) -> None:
-        await self.hass.services.async_call("homeassistant", "restart", blocking=False)
+        try:
+            await self.hass.services.async_call("homeassistant", "restart", blocking=True)
+        except HomeAssistantError as err:
+            # Typically a failed config check. Fall back to asking for a manual restart.
+            _LOGGER.error("Automatic restart refused: %s", err)
+            for name, value in self._boot.restarts.items():
+                if value == _SCHEDULED:
+                    self._boot.restarts[name] = ISSUE_RESTART_REQUIRED
+                    if name in self.sets:
+                        self._publish(name)
 
     # Evaluating sets
 
@@ -286,7 +320,13 @@ class PatchManager:
 
         config = ps.config
         workspace = Workspace(self.config_dir, config.target)
-        version = await self.hass.async_add_executor_job(workspace.manifest_version)
+        try:
+            version = await self.hass.async_add_executor_job(workspace.manifest_version)
+        except (PatchSetError, OSError) as err:
+            _LOGGER.error("Patch set %s: %s", name, err)
+            status.state = STATE_FAILED
+            status.message = str(err)
+            return False
         status.target_version = version
         if version is None:
             status.state = STATE_FAILED
@@ -459,7 +499,10 @@ class PatchManager:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + UPDATE_SETTLE_TIMEOUT
         while True:
-            on_disk = await self.hass.async_add_executor_job(workspace.manifest_version)
+            try:
+                on_disk = await self.hass.async_add_executor_job(workspace.manifest_version)
+            except (PatchSetError, OSError):
+                return  # the run that follows reports it
             if same_version(on_disk, installed):
                 return
             if loop.time() >= deadline:
@@ -499,9 +542,11 @@ class PatchManager:
             by_repository.setdefault(repository, []).append(name)
 
         for repository, group in by_repository.items():
-            results = await self._async_preflight_group(repository, group, version)
+            results = await self._async_preflight_group(
+                repository, [self.sets[n] for n in group], version
+            )
             for name, preflight in results.items():
-                if name not in self.status:
+                if name not in self.status or not self._still_offered(name, version):
                     continue
                 self.status[name].preflight = preflight
                 if preflight.result == PREFLIGHT_WILL_BREAK:
@@ -510,13 +555,19 @@ class PatchManager:
                     )
                 self._publish(name)
 
+    def _still_offered(self, name: str, version: str) -> bool:
+        """False once HACS offers something newer than the release a pre-flight tested."""
+        entity_id = self.status[name].update_entity
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state is not None and state.attributes.get("latest_version") == version
+
     async def _async_preflight_group(
-        self, repository: str | None, names: list[str], version: str
+        self, repository: str | None, sets: list[PatchSet], version: str
     ) -> dict[str, Preflight]:
         def unknown(message: str) -> dict[str, Preflight]:
             return {
-                n: Preflight(version, PREFLIGHT_UNKNOWN, self.sets[n].fingerprint, message)
-                for n in names
+                ps.name: Preflight(version, PREFLIGHT_UNKNOWN, ps.fingerprint, message)
+                for ps in sets
             }
 
         if repository is None:
@@ -525,10 +576,10 @@ class PatchManager:
         try:
             data = await self._async_download(url)
             return {
-                name: await self.hass.async_add_executor_job(
-                    _preflight_from_tarball, self.sets[name], data, version
+                ps.name: await self.hass.async_add_executor_job(
+                    _preflight_from_tarball, ps, data, version
                 )
-                for name in names
+                for ps in sets
             }
         except (aiohttp.ClientError, TimeoutError, PatchSetError) as err:
             _LOGGER.warning("Pre-flight against %s %s failed: %s", repository, version, err)
@@ -600,7 +651,8 @@ class PatchManager:
         status = self.status.get(name)
         if ps is not None and status is not None:
             target = ps.config.target if ps.config else "?"
-            base = {"name": name, "target": target, "version": str(status.target_version)}
+            version = status.target_version or "(not installed)"
+            base = {"name": name, "target": target, "version": version}
             if status.state == STATE_FAILED:
                 detail = status.failure.describe() if status.failure else str(status.message)
                 wanted[ISSUE_FAILED] = {**base, "detail": detail}
@@ -647,6 +699,10 @@ def _target_loaded(target: str) -> bool:
     """
     prefix = f"custom_components.{target}"
     return any(m == prefix or m.startswith(prefix + ".") for m in list(sys.modules))
+
+
+def _paths(ps: PatchSet) -> set[str]:
+    return {path for diff in ps.diffs for path in diff.paths}
 
 
 def same_version(a: str | None, b: str | None) -> bool:

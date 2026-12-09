@@ -216,7 +216,7 @@ def manifest_version_from(text: str | None) -> str | None:
         return None
     try:
         version = json.loads(text).get("version")
-    except ValueError, AttributeError:
+    except (ValueError, AttributeError):
         return None
     return str(version) if version is not None else None
 
@@ -331,6 +331,18 @@ def evaluate(diffs: Iterable[DiffFile], read: Reader) -> Evaluation:
     evaluation = Evaluation("pending", originals=dict(originals), results=state)
     if not evaluation.changed:
         evaluation.state = "applied"
+    for path, content in evaluation.changed.items():
+        parts = path.split("/")
+        # The installed version drives the version gate, backups and revert, so a diff
+        # mustn't move it.
+        if (
+            len(parts) == 3
+            and parts[2] == "manifest.json"
+            and (manifest_version_from(content) != manifest_version_from(originals[path]))
+        ):
+            diff_name = next(d for d, p in steps if p.path == path)
+            failure = Failure(diff_name, path, None, None, "diffs must not change the version")
+            return Evaluation("failed", originals=dict(originals), failure=failure)
     return evaluation
 
 
@@ -419,10 +431,14 @@ def _write_all(
         raise
 
 
+def has_backup(backup_dir: Path) -> bool:
+    return _read_backup_meta(backup_dir) is not None
+
+
 def _read_backup_meta(backup_dir: Path) -> dict | None:
     try:
         meta = json.loads((backup_dir / BACKUP_META).read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
         return None

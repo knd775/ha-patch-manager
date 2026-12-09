@@ -332,6 +332,18 @@ class TestSequencedDiffs:
         assert not (config_dir / path).exists()
 
 
+def test_diff_must_not_change_the_manifest_version(config_dir: Path) -> None:
+    manifest = read(config_dir, MANIFEST) + "\n"
+    (config_dir / MANIFEST).write_text(manifest)
+    bumped = manifest.replace('"0.41.0"', '"0.41.0+local"')
+    write_patch_set(config_dir, diffs={"0001.diff": git_diff(manifest, bumped, MANIFEST)})
+    result = apply(config_dir, load(config_dir))
+    assert result.state == "failed"
+    assert result.failure is not None
+    assert result.failure.reason == "diffs must not change the version"
+    assert read(config_dir, MANIFEST) == manifest
+
+
 class TestBackupsAndRevert:
     backup = Path(".storage/patch_manager/localthings")
 

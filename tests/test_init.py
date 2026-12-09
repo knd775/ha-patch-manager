@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 from pathlib import Path
 import sys
@@ -19,7 +20,10 @@ from pytest_homeassistant_custom_component.common import (
     async_capture_events,
     async_mock_service,
 )
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+from pytest_homeassistant_custom_component.test_util.aiohttp import (
+    AiohttpClientMocker,
+    AiohttpClientMockResponse,
+)
 
 from custom_components.patch_manager import manager as manager_module
 from custom_components.patch_manager.const import DOMAIN
@@ -46,6 +50,16 @@ async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 def patched(config_dir: Path) -> bool:
     return PATCHED_MARKER in (config_dir / CONFIG_FLOW).read_text()
+
+
+def unified(before: str, after: str) -> str:
+    lines = difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        f"a/{CONFIG_FLOW}",
+        f"b/{CONFIG_FLOW}",
+    )
+    return "".join(lines)
 
 
 def issue_ids(hass: HomeAssistant) -> set[str]:
@@ -216,6 +230,23 @@ async def test_auto_restart_once_per_boot(
     assert issue_ids(hass) == {"localthings_restart_required"}
 
 
+async def test_refused_restart_falls_back_to_repair(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(
+        config_dir, yaml_text='target: localthings\nversions: ">=0.41"\nauto_restart: true\n'
+    )
+
+    async def refuse(call: object) -> None:
+        raise HomeAssistantError("configuration.yaml is invalid")
+
+    hass.services.async_register("homeassistant", "restart", refuse)
+    await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert issue_ids(hass) == {"localthings_restart_required"}
+
+
 async def test_restart_loop_guard_across_boots(
     hass: HomeAssistant, config_dir: Path, target_loaded: None
 ) -> None:
@@ -361,6 +392,40 @@ async def test_preflight_downloads_once_for_sets_sharing_a_release(
     assert aioclient_mock.call_count == 1
 
 
+async def test_stale_preflight_result_is_dropped(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    set_update_entity(hass, "v0.41.0", "v0.41.0")
+    await setup_entry(hass)
+    newer_done = asyncio.Event()
+    old_archive = release_tarball("v0.40.0", "0.42.0")
+
+    async def slow_old_download(
+        method: str, url: object, data: object
+    ) -> AiohttpClientMockResponse:
+        await newer_done.wait()
+        return AiohttpClientMockResponse(method, url, response=old_archive)
+
+    async def newer_download(method: str, url: object, data: object) -> AiohttpClientMockResponse:
+        newer_done.set()
+        return AiohttpClientMockResponse(method, url, response=release_tarball("v0.41.0", "0.42.1"))
+
+    aioclient_mock.get(TARBALL_URL, side_effect=slow_old_download)
+    aioclient_mock.get(TARBALL_URL.replace("v0.42.0", "v0.42.1"), side_effect=newer_download)
+
+    # 0.42.1 is offered, and checked, before the 0.42.0 download finishes.
+    set_update_entity(hass, "v0.41.0", "v0.42.0")
+    await asyncio.sleep(0)
+    set_update_entity(hass, "v0.41.0", "v0.42.1")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    state = hass.states.get(SENSOR)
+    assert state.attributes["preflight"]["version"] == "v0.42.1"
+    assert state.state == "applied"
+
+
 async def test_preflight_clears_once_the_update_is_installed(
     hass: HomeAssistant,
     config_dir: Path,
@@ -478,7 +543,69 @@ async def test_revert_service(hass: HomeAssistant, config_dir: Path) -> None:
     # And nothing left to revert after a revert.
     await hass.services.async_call(DOMAIN, "revert", blocking=True)
     with pytest.raises(HomeAssistantError, match="no backup"):
-        await hass.services.async_call(DOMAIN, "revert", blocking=True)
+        await hass.services.async_call(DOMAIN, "revert", {"name": "localthings"}, blocking=True)
+
+
+async def test_revert_all_skips_sets_with_nothing_to_revert(
+    hass: HomeAssistant, config_dir: Path
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, "applied_set")
+    write_patch_set(config_dir, "broken", yaml_text="target: localthings\n")
+    await setup_entry(hass)
+
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    assert not patched(config_dir)
+    with pytest.raises(HomeAssistantError, match="broken"):
+        await hass.services.async_call(DOMAIN, "revert", {"name": "broken"}, blocking=True)
+
+
+async def test_revert_refuses_to_drop_a_later_set(hass: HomeAssistant, config_dir: Path) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, "a_first")
+    original = (config_dir / CONFIG_FLOW).read_text()
+    await setup_entry(hass)
+    first_applied = (config_dir / CONFIG_FLOW).read_text()
+    second = first_applied.replace(
+        "class UnexpectedResponse(CannotConnect):", "class UnexpectedResponse(CannotConnect):  # b"
+    )
+    assert second != first_applied
+    write_patch_set(config_dir, "b_second", diffs={"0001.diff": unified(first_applied, second)})
+    await hass.services.async_call(DOMAIN, "reload", blocking=True)
+    await hass.services.async_call(DOMAIN, "apply", blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == second
+
+    with pytest.raises(HomeAssistantError, match="revert b_second first"):
+        await hass.services.async_call(DOMAIN, "revert", {"name": "a_first"}, blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == second
+
+    # Both at once works: the later set is undone first.
+    await hass.services.async_call(DOMAIN, "revert", blocking=True)
+    assert (config_dir / CONFIG_FLOW).read_text() == original
+
+
+async def test_one_unreadable_target_does_not_stop_other_sets(
+    hass: HomeAssistant, config_dir: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir, "good")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    (config_dir / "custom_components/linked").symlink_to(elsewhere)
+    write_patch_set(
+        config_dir,
+        "linked",
+        yaml_text='target: linked\nversions: ">=0"\n',
+        diffs={
+            "0001.diff": "--- a/custom_components/linked/x\n+++ b/custom_components/linked/x\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        },
+    )
+    await setup_entry(hass)
+
+    assert patched(config_dir)
+    state = hass.states.get("sensor.patch_linked")
+    assert state.state == "failed"
+    assert "symlinked folder" in state.attributes["message"]
 
 
 async def test_reload_adds_and_removes_sets(hass: HomeAssistant, config_dir: Path) -> None:
