@@ -205,9 +205,15 @@ def _parse_hunk(lines: list[str], i: int) -> tuple[Hunk, int]:
     body: list[list[str]] = []
     old_left, new_left = old_len, new_len
     while old_left > 0 or new_left > 0:
-        if i >= len(lines):
+        if i < len(lines):
+            line = lines[i]
+        elif old_left == new_left:
+            # Only context is missing at the end of the text. Pasting through a form
+            # trims trailing whitespace, which removes blank context lines (" "). If the
+            # missing lines weren't blank, the context check when applying refuses it.
+            line = ""
+        else:
             raise DiffParseError(f"truncated hunk: {header}")
-        line = lines[i]
         if line.startswith("\\"):
             _drop_newline(body, header)
             i += 1
