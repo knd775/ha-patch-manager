@@ -49,28 +49,28 @@ them by hand.
 Each folder under `/config/patches/` with a `patch.yaml` is one patch set:
 
 ```
-/config/patches/localthings/
+/config/patches/my_integration/
 ├── patch.yaml
-└── 0001-owner-uuid.diff
+└── 0001-fix-login.diff
 ```
 
 ```yaml
-target: localthings          # integration domain under custom_components/
-versions: ">=0.41,<0.43"     # PEP 440 specifier, checked against the target's manifest.json
-description: Retry /device/0 with the owner UUID
+target: my_integration       # integration domain under custom_components/
+versions: ">=1.4,<1.6"       # PEP 440 specifier, checked against the target's manifest.json
+description: Retry the login once on a 401
 auto_restart: false          # restart Home Assistant after a successful apply
 # Optional overrides when discovery doesn't work:
-# update_entity: update.localthings_update
-# repository: mbillow/localthings
+# update_entity: update.my_integration_update
+# repository: someone/my_integration
 # Set by the UI for sets added from a link; only fetched when you ask:
-# source_url: https://github.com/mbillow/localthings/pull/7
+# source_url: https://github.com/someone/my_integration/pull/7
 ```
 
 The `*.diff` files are ordinary `git diff` output with paths relative to `/config`, applied with
 `-p1` in filename order. Make one from a git checkout of the integration:
 
 ```sh
-git diff > /config/patches/localthings/0001-owner-uuid.diff
+git diff > /config/patches/my_integration/0001-fix-login.diff
 ```
 
 The paths must start with `custom_components/<target>/`. Patch Manager refuses renames, mode
@@ -168,8 +168,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy
 ```
 
-`tests/fixtures/localthings/` vendors `config_flow.py` and `manifest.json` from
-[mbillow/localthings](https://github.com/mbillow/localthings) v0.41.0 and v0.40.0 (MIT, license
-included) unmodified. The tests check that the owner-UUID diff produces git's exact post-image
-on v0.41.0, reports `applied` on a second run, and fails cleanly on v0.40.0. Ruff excludes that
-folder because the tests depend on its bytes.
+`tests/fixtures/acme/` holds two releases of a small made-up integration and a `git diff`
+against the newer one. The tests check that the diff produces git's exact post-image on 1.1.0,
+reports `applied` on a second run, and fails cleanly on 1.0.0. Ruff excludes that folder because
+the tests depend on its bytes.

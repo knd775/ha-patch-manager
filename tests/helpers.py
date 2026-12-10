@@ -14,10 +14,10 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.patch_manager.const import DOMAIN
 
-FIXTURES = Path(__file__).parent / "fixtures" / "localthings"
-OWNER_UUID_DIFF = FIXTURES / "0001-owner-uuid.diff"
-CONFIG_FLOW = "custom_components/localthings/config_flow.py"
-MANIFEST = "custom_components/localthings/manifest.json"
+FIXTURES = Path(__file__).parent / "fixtures" / "acme"
+FIX_DIFF = FIXTURES / "0001-retry-unauthorized.diff"
+CLIENT = "custom_components/acme/client.py"
+MANIFEST = "custom_components/acme/manifest.json"
 
 
 async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
@@ -29,12 +29,12 @@ async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 
 def unified(before: str, after: str) -> str:
-    """A diff of LocalThings' config_flow.py, as `diff -u` writes it."""
+    """A diff of Acme's client.py, as `diff -u` writes it."""
     lines = difflib.unified_diff(
         before.splitlines(keepends=True),
         after.splitlines(keepends=True),
-        f"a/{CONFIG_FLOW}",
-        f"b/{CONFIG_FLOW}",
+        f"a/{CLIENT}",
+        f"b/{CLIENT}",
     )
     return "".join(lines)
 
@@ -62,11 +62,11 @@ def dig(value: JsonValueType, *keys: str | int) -> JsonValueType:
     return value
 
 
-def install_localthings(config_dir: Path, tag: str = "v0.41.0", version: str | None = None) -> None:
-    """Put a LocalThings release's config_flow.py and manifest.json under custom_components."""
-    target = config_dir / "custom_components" / "localthings"
+def install_acme(config_dir: Path, tag: str = "v1.1.0", version: str | None = None) -> None:
+    """Put a Acme release's client.py and manifest.json under custom_components."""
+    target = config_dir / "custom_components" / "acme"
     target.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(FIXTURES / tag / "config_flow.py", target / "config_flow.py")
+    shutil.copyfile(FIXTURES / tag / "client.py", target / "client.py")
     manifest = json.loads((FIXTURES / tag / "manifest.json").read_text())
     if version is not None:
         manifest["version"] = version
@@ -75,7 +75,7 @@ def install_localthings(config_dir: Path, tag: str = "v0.41.0", version: str | N
 
 def write_patch_set(
     config_dir: Path,
-    name: str = "localthings",
+    name: str = "acme",
     *,
     yaml_text: str | None = None,
     diffs: dict[str, str] | None = None,
@@ -85,22 +85,22 @@ def write_patch_set(
     (folder / "patch.yaml").write_text(
         yaml_text
         if yaml_text is not None
-        else 'target: localthings\nversions: ">=0.41,<0.43"\ndescription: owner UUID retry\n'
+        else 'target: acme\nversions: ">=1.1,<1.3"\ndescription: retry on 401\n'
     )
     if diffs is None:
-        diffs = {"0001-owner-uuid.diff": OWNER_UUID_DIFF.read_text()}
+        diffs = {"0001-retry-unauthorized.diff": FIX_DIFF.read_text()}
     for filename, text in diffs.items():
         (folder / filename).write_text(text)
     return folder
 
 
-def release_tarball(tag: str, version: str | None = None, top: str = "localthings-0.42.0") -> bytes:
-    """A GitHub-style source archive of a LocalThings release built from the fixtures."""
+def release_tarball(tag: str, version: str | None = None, top: str = "acme-1.2.0") -> bytes:
+    """A GitHub-style source archive of a Acme release built from the fixtures."""
     manifest = json.loads((FIXTURES / tag / "manifest.json").read_text())
     if version is not None:
         manifest["version"] = version
     members = {
-        f"{top}/{CONFIG_FLOW}": (FIXTURES / tag / "config_flow.py").read_bytes(),
+        f"{top}/{CLIENT}": (FIXTURES / tag / "client.py").read_bytes(),
         f"{top}/{MANIFEST}": json.dumps(manifest).encode(),
         f"{top}/README.md": b"readme",
     }

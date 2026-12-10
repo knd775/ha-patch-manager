@@ -1,0 +1,36 @@
+diff --git a/custom_components/acme/client.py b/custom_components/acme/client.py
+index 6244f75..bbbbf6d 100644
+--- a/custom_components/acme/client.py
++++ b/custom_components/acme/client.py
+@@ -17,6 +17,12 @@ class UnexpectedResponse(CannotConnect):
+     error_key = "unexpected_response"
+ 
+ 
++class Unauthorized(UnexpectedResponse):
++    """The hub accepted the login but refused the request with a 401."""
++
++    error_key = "unauthorized"
++
++
+ class HubInStandby(CannotConnect):
+     """The hub is asleep and only answers its wake endpoint."""
+ 
+@@ -34,10 +40,17 @@ def read_device(transport: Any, host: str) -> dict[str, Any]:
+     if code == 200 and isinstance(body, dict):
+         body["subdevices"] = sorted(body.get("subdevices", []), key=_subdevice_order)
+         return body
++    if code == 401:
++        raise Unauthorized(f"{host} refused /device/0")
+     raise UnexpectedResponse(f"{host} answered /device/0 with {code}")
+ 
+ 
+ def probe(transport: Any, host: str, token: str) -> dict[str, Any]:
+     """Log in and read the device record."""
+     transport.login(host, token)
+-    return read_device(transport, host)
++    try:
++        return read_device(transport, host)
++    except Unauthorized:
++        # A stale session answers 401, and one fresh login fixes it.
++        transport.login(host, token)
++        return read_device(transport, host)

@@ -17,18 +17,18 @@ from custom_components.patch_manager import patchset
 from custom_components.patch_manager.const import DOMAIN, SUBENTRY_PATCH_SET
 
 from .helpers import (
-    CONFIG_FLOW,
+    CLIENT,
+    FIX_DIFF,
     FIXTURES,
-    OWNER_UUID_DIFF,
-    install_localthings,
+    install_acme,
     setup_entry,
     state_of,
     unified,
 )
 
-SENSOR = "sensor.patch_owner_uuid"
-PR_URL = "https://github.com/mbillow/localthings/pull/7"
-PR_DIFF_URL = "https://github.com/mbillow/localthings/pull/7.diff"
+SENSOR = "sensor.patch_retry_fix"
+PR_URL = "https://github.com/example/acme/pull/7"
+PR_DIFF_URL = "https://github.com/example/acme/pull/7.diff"
 README_SECTION = (
     "diff --git a/README.md b/README.md\n"
     "--- a/README.md\n"
@@ -37,7 +37,7 @@ README_SECTION = (
     "-old\n"
     "+new\n"
 )
-ORIGINAL = (FIXTURES / "v0.41.0" / "config_flow.py").read_text()
+ORIGINAL = (FIXTURES / "v1.1.0" / "client.py").read_text()
 
 
 async def add_set(hass: HomeAssistant, entry: MockConfigEntry, **source: str) -> dict[str, object]:
@@ -47,28 +47,28 @@ async def add_set(hass: HomeAssistant, entry: MockConfigEntry, **source: str) ->
     )
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"name": "owner_uuid", "target": "localthings", **source}
+        result["flow_id"], {"name": "retry_fix", "target": "acme", **source}
     )
     assert result["type"] is FlowResultType.FORM, result.get("errors")
     assert result["step_id"] == "details"
     details = result
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"versions": "==0.41.0", "auto_restart": False}
+        result["flow_id"], {"versions": "==1.1.0", "auto_restart": False}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     return dict(details)
 
 
-def config_flow_text(config_dir: Path) -> str:
-    return (config_dir / CONFIG_FLOW).read_text()
+def client_text(config_dir: Path) -> str:
+    return (config_dir / CLIENT).read_text()
 
 
 def rename_diff(old: str, new: str) -> str:
-    """A git diff for LocalThings v0.41.0 that renames one string."""
+    """A git diff for Acme v1.1.0 that renames one string."""
     after = ORIGINAL.replace(old, new, 1)
     assert after != ORIGINAL
-    return f"diff --git a/{CONFIG_FLOW} b/{CONFIG_FLOW}\n" + unified(ORIGINAL, after)
+    return f"diff --git a/{CLIENT} b/{CLIENT}\n" + unified(ORIGINAL, after)
 
 
 @pytest.mark.parametrize(
@@ -81,7 +81,7 @@ def rename_diff(old: str, new: str) -> str:
             "https://github.com/o/r/commit/0123abc.diff",
         ),
         ("https://github.com/o/r/compare/v1...v2", "https://github.com/o/r/compare/v1...v2.diff"),
-        (f"{PR_URL}/commits/0123abc", "https://github.com/mbillow/localthings/commit/0123abc.diff"),
+        (f"{PR_URL}/commits/0123abc", "https://github.com/example/acme/commit/0123abc.diff"),
         (f"{PR_URL}.patch", f"{PR_URL}.patch"),
         ("https://example.com/fix.diff", "https://example.com/fix.diff"),
     ],
@@ -91,48 +91,46 @@ def test_github_diff_url(url: str, expected: str) -> None:
 
 
 def test_target_sections_drops_other_files() -> None:
-    fixture = OWNER_UUID_DIFF.read_text()
-    kept, dropped = patchset.target_sections(
-        README_SECTION + fixture + README_SECTION, "localthings"
-    )
+    fixture = FIX_DIFF.read_text()
+    kept, dropped = patchset.target_sections(README_SECTION + fixture + README_SECTION, "acme")
     assert kept == fixture
     assert dropped == ["README.md"]
 
 
 async def test_add_pasted_diff(hass: HomeAssistant, config_dir: Path) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
 
     # Pasted without its final newline, as text boxes tend to do.
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text().rstrip("\n"))
+    await add_set(hass, entry, diff=FIX_DIFF.read_text().rstrip("\n"))
 
-    assert "class DeviceUnauthorized" in config_flow_text(config_dir)
+    assert "class Unauthorized" in client_text(config_dir)
     assert state_of(hass, SENSOR).state == "applied"
-    folder = config_dir / "patches" / "owner_uuid"
+    folder = config_dir / "patches" / "retry_fix"
     assert yaml.safe_load((folder / "patch.yaml").read_text()) == {
-        "target": "localthings",
-        "versions": "==0.41.0",
+        "target": "acme",
+        "versions": "==1.1.0",
         "auto_restart": False,
     }
     (subentry,) = entry.subentries.values()
-    assert subentry.title == "owner_uuid"
+    assert subentry.title == "retry_fix"
 
 
 async def test_add_from_github_keeps_only_the_target(
     hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    aioclient_mock.get(PR_DIFF_URL, text=README_SECTION + OWNER_UUID_DIFF.read_text())
+    aioclient_mock.get(PR_DIFF_URL, text=README_SECTION + FIX_DIFF.read_text())
 
     details = await add_set(hass, entry, source_url=PR_URL)
 
     placeholders = details["description_placeholders"]
     assert isinstance(placeholders, dict)
-    assert placeholders["files"] == f"- `{CONFIG_FLOW}`"
+    assert placeholders["files"] == f"- `{CLIENT}`"
     assert placeholders["dropped"] == "- `README.md`"
-    folder = config_dir / "patches" / "owner_uuid"
-    assert (folder / "patch.diff").read_text() == OWNER_UUID_DIFF.read_text()
+    folder = config_dir / "patches" / "retry_fix"
+    assert (folder / "patch.diff").read_text() == FIX_DIFF.read_text()
     assert yaml.safe_load((folder / "patch.yaml").read_text())["source_url"] == PR_URL
     assert state_of(hass, SENSOR).state == "applied"
 
@@ -166,14 +164,14 @@ async def test_add_from_an_uploaded_file(
     encoding: str,
     newline: str,
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    content = OWNER_UUID_DIFF.read_text().replace("\n", newline)
+    content = FIX_DIFF.read_text().replace("\n", newline)
     file_id = await upload(hass_client, "fix.patch", content, encoding)
 
     await add_set(hass, entry, diff_file=file_id)
 
-    assert "class DeviceUnauthorized" in config_flow_text(config_dir)
+    assert "class Unauthorized" in client_text(config_dir)
     assert state_of(hass, SENSOR).state == "applied"
 
 
@@ -183,9 +181,9 @@ async def test_a_file_replaces_the_diff_and_clears_the_link(
     aioclient_mock: AiohttpClientMocker,
     hass_client: ClientSessionGenerator,
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    aioclient_mock.get(PR_DIFF_URL, text=OWNER_UUID_DIFF.read_text())
+    aioclient_mock.get(PR_DIFF_URL, text=FIX_DIFF.read_text())
     await add_set(hass, entry, source_url=PR_URL)
     replacement = rename_diff('error_key = "unexpected_response"', 'error_key = "from_file"')
     file_id = await upload(hass_client, "fix.diff", replacement)
@@ -193,10 +191,10 @@ async def test_a_file_replaces_the_diff_and_clears_the_link(
     result = await reconfigure(hass, entry, source_url=PR_URL, diff_file=file_id)
     assert result["reason"] == "reconfigure_successful"
 
-    text = config_flow_text(config_dir)
+    text = client_text(config_dir)
     assert 'error_key = "from_file"' in text
-    assert "class DeviceUnauthorized" not in text
-    folder = config_dir / "patches" / "owner_uuid"
+    assert "class Unauthorized" not in text
+    folder = config_dir / "patches" / "retry_fix"
     assert "source_url" not in yaml.safe_load((folder / "patch.yaml").read_text())
 
 
@@ -216,13 +214,13 @@ async def test_a_file_replaces_the_diff_and_clears_the_link(
 async def test_add_rejects_unusable_sources(
     hass: HomeAssistant, config_dir: Path, source: dict[str, str], error: dict[str, str]
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
     result = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_PATCH_SET), context={"source": SOURCE_USER}
     )
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"name": "owner_uuid", "target": "localthings", **source}
+        result["flow_id"], {"name": "retry_fix", "target": "acme", **source}
     )
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == error
@@ -232,12 +230,12 @@ async def test_add_rejects_unusable_sources(
 async def test_refetch_replaces_the_applied_diff(
     hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
     first = rename_diff('error_key = "unexpected_response"', 'error_key = "first"')
     aioclient_mock.get(PR_DIFF_URL, text=first)
     await add_set(hass, entry, source_url=PR_URL)
-    assert 'error_key = "first"' in config_flow_text(config_dir)
+    assert 'error_key = "first"' in client_text(config_dir)
 
     # The pull request changed upstream. Saving without asking for a refetch keeps the old diff.
     aioclient_mock.clear_requests()
@@ -252,7 +250,7 @@ async def test_refetch_replaces_the_applied_diff(
             {
                 "source_url": PR_URL,
                 "refetch": refetch,
-                "versions": "==0.41.0",
+                "versions": "==1.1.0",
                 "auto_restart": False,
             },
         )
@@ -262,11 +260,11 @@ async def test_refetch_replaces_the_applied_diff(
 
     await reconfigure(refetch=False)
     assert aioclient_mock.call_count == 0
-    assert 'error_key = "first"' in config_flow_text(config_dir)
+    assert 'error_key = "first"' in client_text(config_dir)
 
     await reconfigure(refetch=True)
     assert aioclient_mock.call_count == 1
-    text = config_flow_text(config_dir)
+    text = client_text(config_dir)
     assert 'error_key = "second"' in text
     assert 'error_key = "first"' not in text
     assert state_of(hass, SENSOR).state == "applied"
@@ -275,26 +273,26 @@ async def test_refetch_replaces_the_applied_diff(
 async def test_removing_the_subentry_reverts_and_deletes(
     hass: HomeAssistant, config_dir: Path
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
     (subentry_id,) = entry.subentries
 
     assert hass.config_entries.async_remove_subentry(entry, subentry_id)
     await hass.async_block_till_done()
 
-    assert config_flow_text(config_dir) == ORIGINAL
-    assert not (config_dir / "patches" / "owner_uuid").exists()
-    assert not (config_dir / ".storage" / DOMAIN / "owner_uuid").exists()
+    assert client_text(config_dir) == ORIGINAL
+    assert not (config_dir / "patches" / "retry_fix").exists()
+    assert not (config_dir / ".storage" / DOMAIN / "retry_fix").exists()
     assert hass.states.get(SENSOR) is None
 
 
 async def test_subentry_removed_while_unloaded_is_cleaned_up_on_setup(
     hass: HomeAssistant, config_dir: Path
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
     (subentry_id,) = entry.subentries
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
@@ -303,8 +301,8 @@ async def test_subentry_removed_while_unloaded_is_cleaned_up_on_setup(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert config_flow_text(config_dir) == ORIGINAL
-    assert not (config_dir / "patches" / "owner_uuid").exists()
+    assert client_text(config_dir) == ORIGINAL
+    assert not (config_dir / "patches" / "retry_fix").exists()
 
 
 async def reconfigure(
@@ -313,7 +311,7 @@ async def reconfigure(
     (subentry_id,) = entry.subentries
     result = await entry.start_subentry_reconfigure_flow(hass, subentry_id)
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"versions": "==0.41.0", "auto_restart": False, **changes}
+        result["flow_id"], {"versions": "==1.1.0", "auto_restart": False, **changes}
     )
     await hass.async_block_till_done()
     return dict(result)
@@ -322,10 +320,10 @@ async def reconfigure(
 async def test_replacement_that_does_not_apply_changes_nothing(
     hass: HomeAssistant, config_dir: Path
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
-    before = config_flow_text(config_dir)
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
+    before = client_text(config_dir)
     # Written against text the installed release doesn't have.
     broken = rename_diff('error_key = "unexpected_response"', 'error_key = "x"').replace(
         " class UnexpectedResponse", " class SomethingElse"
@@ -335,45 +333,45 @@ async def test_replacement_that_does_not_apply_changes_nothing(
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "does_not_apply"}
-    assert config_flow_text(config_dir) == before
+    assert client_text(config_dir) == before
     assert state_of(hass, SENSOR).state == "applied"
 
 
 async def test_editing_settings_keeps_a_revert(hass: HomeAssistant, config_dir: Path) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
-    await hass.services.async_call(DOMAIN, "revert", {"name": "owner_uuid"}, blocking=True)
-    assert config_flow_text(config_dir) == ORIGINAL
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
+    await hass.services.async_call(DOMAIN, "revert", {"name": "retry_fix"}, blocking=True)
+    assert client_text(config_dir) == ORIGINAL
 
     result = await reconfigure(hass, entry, description="still reverted")
 
     assert result["reason"] == "reconfigure_successful"
-    assert config_flow_text(config_dir) == ORIGINAL
+    assert client_text(config_dir) == ORIGINAL
     assert state_of(hass, SENSOR).attributes["description"] == "still reverted"
 
 
 async def test_deleting_the_integration_leaves_ui_sets_alone(
     hass: HomeAssistant, config_dir: Path
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
     assert await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
 
     await setup_entry(hass)
 
-    assert (config_dir / "patches" / "owner_uuid" / "patch.yaml").exists()
-    assert "class DeviceUnauthorized" in config_flow_text(config_dir)
+    assert (config_dir / "patches" / "retry_fix" / "patch.yaml").exists()
+    assert "class Unauthorized" in client_text(config_dir)
 
 
 async def test_refetching_an_unchanged_diff_leaves_the_files_alone(
     hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    aioclient_mock.get(PR_DIFF_URL, text=OWNER_UUID_DIFF.read_text())
+    aioclient_mock.get(PR_DIFF_URL, text=FIX_DIFF.read_text())
     await add_set(hass, entry, source_url=PR_URL)
     logbook = async_capture_events(hass, "logbook_entry")
 
@@ -386,9 +384,9 @@ async def test_refetching_an_unchanged_diff_leaves_the_files_alone(
 
 
 async def test_empty_versions_are_refused(hass: HomeAssistant, config_dir: Path) -> None:
-    install_localthings(config_dir)
+    install_acme(config_dir)
     entry = await setup_entry(hass)
-    await add_set(hass, entry, diff=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
 
     result = await reconfigure(hass, entry, versions=" ")
 
