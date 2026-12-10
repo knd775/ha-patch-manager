@@ -80,8 +80,8 @@ _AUTO_RESTART = probatio.Optional(
 
 @dataclass(slots=True, kw_only=True)
 class PatchManagerAPI(llm.API):
-    # Home Assistant 2026.12 checks this before handing out the tools; older versions rely on
-    # the check in each tool.
+    # Newer Home Assistant versions check this before handing out the tools; older ones rely
+    # on the check in each tool.
     requires_admin: bool = True
 
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:

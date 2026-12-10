@@ -80,7 +80,7 @@ async def test_tools_need_an_admin(
     try:
         api = await llm.async_get_api(hass, DOMAIN, context)
     except Unauthorized:
-        return  # Home Assistant 2026.12 refuses before handing out the tools.
+        return  # Newer Home Assistant versions refuse before handing out the tools.
 
     with pytest.raises(Unauthorized):
         await call_tool(api, "list_patch_sets")

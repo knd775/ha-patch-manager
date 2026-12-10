@@ -109,7 +109,6 @@ async def async_load_replacement(
 
 
 def default_versions(installed: str | None) -> str:
-    """A new set's range: the installed version exactly."""
     return f"=={installed}" if installed else ""
 
 

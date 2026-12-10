@@ -154,7 +154,6 @@ async def test_update_replaces_the_diff(
     # The link no longer matches the diff.
     assert "source_url" not in settings(config_dir)
 
-    # Refetching brings the linked diff back.
     await call(hass, "update", name="fix", source_url=FIX_URL, refetch=True)
     assert "class Unauthorized" in client_text(config_dir)
     assert settings(config_dir)["source_url"] == FIX_URL
