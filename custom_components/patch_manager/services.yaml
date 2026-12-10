@@ -1,0 +1,22 @@
+check:
+  fields:
+    name:
+      example: my_integration
+      selector:
+        text:
+          multiple: true
+apply:
+  fields:
+    name:
+      example: my_integration
+      selector:
+        text:
+          multiple: true
+revert:
+  fields:
+    name:
+      example: my_integration
+      selector:
+        text:
+          multiple: true
+reload:

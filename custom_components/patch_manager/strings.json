@@ -1,0 +1,187 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Patch Manager",
+        "description": "Patch sets live in the `patches` folder of your configuration directory. Once this is set up, add sets from the integration page or put them in that folder yourself."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Patch Manager is already set up."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "patch_set": {
+        "state": {
+          "applied": "Applied",
+          "pending": "Pending",
+          "failed": "Failed",
+          "version_mismatch": "Version mismatch",
+          "will_break": "Will break"
+        }
+      }
+    }
+  },
+  "issues": {
+    "failed": {
+      "title": "Patch set {name} failed",
+      "description": "Patch set **{name}** could not be applied to {target} {version}. Nothing was written.\n\n{detail}\n\nUpdate the diff for this version, then call `patch_manager.apply`."
+    },
+    "version_mismatch": {
+      "title": "Patch set {name} skipped: {target} {version} is not covered",
+      "description": "Patch set **{name}** covers {target} versions `{versions}`, but {version} is installed, so it was not applied. Check the diff against the new version and widen `versions` in its `patch.yaml`, then call `patch_manager.reload` and `patch_manager.apply`."
+    },
+    "will_break": {
+      "title": "Updating {target} to {new_version} will break patch set {name}",
+      "description": "A dry run of patch set **{name}** against {target} {new_version} failed:\n\n{detail}\n\nIf you update, the patch will not be applied. Prepare a diff for {new_version} first, or hold off on the update."
+    },
+    "restart_required": {
+      "title": "Restart to load patch set {name}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Restart to load patch set {name}",
+            "description": "Patch set **{name}** changed files in {target} {version} after it was loaded. Restart Home Assistant for the changes to take effect.\n\nSubmit to restart now."
+          }
+        },
+        "abort": {
+          "restart_failed": "Home Assistant refused to restart: {detail}",
+          "issue_gone": "This repair no longer applies."
+        }
+      }
+    },
+    "restart_loop": {
+      "title": "Patch set {name} keeps being re-applied",
+      "description": "Patch set **{name}** was applied to {target} {version} and Home Assistant restarted, but after the restart it had to be applied again. Something is undoing the patch on every boot, so Patch Manager did not restart again. Check what writes to `custom_components/{target}`."
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "Patch Manager is not set up."
+    },
+    "unknown_patch_set": {
+      "message": "Unknown patch set(s): {names}."
+    }
+  },
+  "services": {
+    "check": {
+      "name": "Check",
+      "description": "Dry-runs patch sets and reports their status without writing anything.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "apply": {
+      "name": "Apply",
+      "description": "Applies pending patch sets. Each set is written in full or not at all.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "revert": {
+      "name": "Revert",
+      "description": "Restores the files backed up before patch sets were applied. Reverted sets stay unapplied until you call apply or the target is updated.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Patch set folder names. Leave empty for all."
+        }
+      }
+    },
+    "reload": {
+      "name": "Reload",
+      "description": "Re-reads the patches folder and checks every set."
+    }
+  },
+  "config_subentries": {
+    "patch_set": {
+      "initiate_flow": {
+        "user": "Add patch set",
+        "reconfigure": "Edit patch set"
+      },
+      "entry_type": "Patch set",
+      "step": {
+        "user": {
+          "title": "Add patch set",
+          "description": "Give a link to the change, paste the diff or choose a diff file. For a GitHub pull request, commit or compare page, the diff is fetched for you. Files outside the chosen integration, such as tests and docs, are left out.\n\nThe set is saved in the `{folder}` folder of your configuration directory.",
+          "data": {
+            "name": "Name",
+            "target": "Integration",
+            "source_url": "Link",
+            "diff": "Diff",
+            "diff_file": "Diff file"
+          },
+          "data_description": {
+            "name": "Letters, digits, `_`, `.` and `-`. Also the name of the set's folder.",
+            "target": "The custom integration to patch.",
+            "source_url": "A GitHub pull request, commit or compare page, or any URL that serves a unified diff. It's saved so you can fetch it again later.",
+            "diff": "A unified diff, as written by `git diff`. Leave empty when you give a link or a file.",
+            "diff_file": "A `.diff`, `.patch` or `.txt` file, such as one saved from `git diff` or `git format-patch`."
+          }
+        },
+        "details": {
+          "title": "Patch set details",
+          "description": "Files the diff changes:\n{files}\n\nLeft out because they're outside the integration:\n{dropped}\n\nThe set is applied when you submit.",
+          "data": {
+            "versions": "Versions",
+            "description": "Description",
+            "auto_restart": "Restart automatically"
+          },
+          "data_description": {
+            "versions": "Target versions the diff is written for, as a PEP 440 specifier such as `==1.2.0` or `>=1.2,<1.3`. Other versions are skipped instead of patched.",
+            "description": "Optional note shown on the patch set's sensor.",
+            "auto_restart": "Restart Home Assistant after applying, so the patched code loads. Without this, a repair asks you to restart."
+          }
+        },
+        "reconfigure": {
+          "title": "Edit {name}",
+          "description": "Change the settings for this patch set, or replace its diff for {target}. A replaced diff is applied after the old one is reverted. The link is only fetched when you ask, or when you change it.",
+          "data": {
+            "source_url": "Link",
+            "refetch": "Fetch the link again",
+            "diff": "Replace the diff",
+            "diff_file": "Replace with a file",
+            "versions": "Versions",
+            "description": "Description",
+            "auto_restart": "Restart automatically"
+          },
+          "data_description": {
+            "source_url": "Where the diff came from.",
+            "refetch": "Download the diff from the link again and use it in place of the current one.",
+            "diff": "Paste a new diff to use instead of the current one. Leave empty to keep it. A pasted diff clears the link, since it no longer matches it.",
+            "diff_file": "A `.diff`, `.patch` or `.txt` file to use instead of the current diff. Like a pasted diff, it clears the link.",
+            "versions": "Target versions the diff is written for, as a PEP 440 specifier such as `==1.2.0` or `>=1.2,<1.3`. Other versions are skipped instead of patched.",
+            "description": "Optional note shown on the patch set's sensor.",
+            "auto_restart": "Restart Home Assistant after applying, so the patched code loads. Without this, a repair asks you to restart."
+          }
+        }
+      },
+      "error": {
+        "invalid_name": "Use only letters, digits, `_`, `.` and `-`, starting with a letter, digit or `_`.",
+        "name_exists": "A patch set with this name already exists.",
+        "no_source": "Give a link, paste a diff or choose a file.",
+        "one_source": "Use only one of the link, the pasted diff and the file.",
+        "no_url": "There's no link to fetch from.",
+        "cannot_fetch": "Couldn't download the diff: {detail}",
+        "invalid_diff": "The diff can't be used: {detail}",
+        "no_target_changes": "The diff doesn't change anything under `{detail}`.",
+        "invalid_versions": "Not a valid version specifier.",
+        "save_failed": "Couldn't save the patch set: {detail}",
+        "does_not_apply": "The diff doesn't apply to the installed version, so nothing was changed: {detail}",
+        "cannot_read_file": "Couldn't read the file: {detail}"
+      },
+      "abort": {
+        "not_loaded": "Patch Manager isn't loaded.",
+        "no_integrations": "There are no custom integrations to patch.",
+        "set_unreadable": "Patch set {name} can't be edited here: {detail}. Fix its folder by hand."
+      }
+    }
+  }
+}
