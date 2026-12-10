@@ -4,7 +4,6 @@ import codecs
 
 import aiohttp
 from homeassistant.components.file_upload import process_uploaded_file
-from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -17,11 +16,10 @@ from .const import (
     DOMAIN,
     FETCH_MAX_BYTES,
     FETCH_TIMEOUT,
-    SUBENTRY_PATCH_SET,
 )
 from .diff import DiffError
 from .manager import DiffDoesNotApply, NameTaken, PatchManager, any_exists, async_download
-from .patchset import PreparedDiff
+from .patchset import PatchSetConfig, PreparedDiff
 
 
 class EditError(ServiceValidationError):
@@ -40,18 +38,6 @@ class EditError(ServiceValidationError):
         self.key = key
         self.field = field
         self.detail = detail
-
-
-def ui_subentry(manager: PatchManager, name: str) -> ConfigSubentry | None:
-    """The subentry of a set added from the UI or a service; None for one written by hand."""
-    return next(
-        (
-            sub
-            for sub in manager.entry.subentries.values()
-            if sub.subentry_type == SUBENTRY_PATCH_SET and sub.data.get(CONF_NAME) == name
-        ),
-        None,
-    )
 
 
 async def async_check_new_name(manager: PatchManager, name: str) -> None:
@@ -93,6 +79,38 @@ async def async_load_diff(
         raise EditError("no_target_changes", detail=f"custom_components/{target}/") from err
     except (DiffError, patchset.PathRefused) as err:
         raise EditError("invalid_diff", detail=str(err)) from err
+
+
+async def async_load_replacement(
+    hass: HomeAssistant,
+    current: PatchSetConfig,
+    *,
+    url: str,
+    refetch: bool,
+    pasted: str = "",
+    file_id: str = "",
+) -> tuple[PreparedDiff | None, str | None]:
+    """The diff an edit replaces the set's diff with, if any, and the link to keep.
+
+    The link is only fetched on request, and changing it counts as a request. A pasted or
+    uploaded diff no longer matches the link, and refetching would discard it, so it clears
+    the link.
+    """
+    local = bool(pasted or file_id)
+    refetch = refetch or bool(url and url != current.source_url)
+    if refetch and not url:
+        raise EditError("no_url", CONF_SOURCE_URL)
+    prepared = None
+    if refetch or local:
+        prepared = await async_load_diff(
+            hass, current.target, url=url if refetch else None, pasted=pasted, file_id=file_id
+        )
+    return prepared, None if local else url or None
+
+
+def default_versions(installed: str | None) -> str:
+    """A new set's range: the installed version exactly."""
+    return f"=={installed}" if installed else ""
 
 
 async def async_save(

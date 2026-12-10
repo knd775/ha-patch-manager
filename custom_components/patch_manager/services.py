@@ -109,15 +109,14 @@ def _require_known(manager: PatchManager, names: list[str]) -> None:
         )
 
 
-def _require_ui_set(manager: PatchManager, name: str) -> ConfigSubentry:
+def _require_ui_set(manager: PatchManager, name: str) -> None:
     _require_known(manager, [name])
-    if (subentry := editing.ui_subentry(manager, name)) is None:
+    if manager.ui_subentry(name) is None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="edited_by_hand",
             translation_placeholders={"name": name},
         )
-    return subentry
 
 
 async def _check(call: ServiceCall) -> ServiceResponse:
@@ -158,7 +157,7 @@ async def _get(call: ServiceCall) -> ServiceResponse:
         "source_url": ps.config.source_url if ps.config else None,
         "load_error": ps.error,
         # Sets written by hand are edited in their folder; the edit services refuse them.
-        "editable": editing.ui_subentry(manager, name) is not None,
+        "editable": manager.ui_subentry(name) is not None,
         "diff_text": texts,
     }
 
@@ -181,9 +180,7 @@ async def _create(call: ServiceCall) -> ServiceResponse:
     prepared = await editing.async_load_diff(
         hass, target, url=url, pasted=_pasted(call.data.get(CONF_DIFF, ""))
     )
-    versions = call.data.get(CONF_VERSIONS) or (
-        f"=={installed[target]}" if installed[target] else ""
-    )
+    versions = call.data.get(CONF_VERSIONS) or editing.default_versions(installed[target])
     await editing.async_save(
         manager,
         name,
@@ -220,43 +217,31 @@ async def _update(call: ServiceCall) -> ServiceResponse:
     if current is None:
         raise EditError("unreadable", detail=manager.sets[name].error or "")
 
-    pasted = _pasted(call.data.get(CONF_DIFF, ""))
-    url = call.data.get(CONF_SOURCE_URL, "").strip()
-    updates: dict[str, object | None] = {}
-    diff = None
-    dropped: list[JsonValueType] = []
-    prepared = None
-    if pasted:
-        prepared = await editing.async_load_diff(hass, current.target, url=url, pasted=pasted)
-        # A pasted diff no longer matches the link, and refetching would discard it.
-        updates[CONF_SOURCE_URL] = None
-    elif url or call.data.get(CONF_REFETCH):
-        if not (source := url or current.source_url):
-            raise EditError("no_url", CONF_SOURCE_URL)
-        prepared = await editing.async_load_diff(hass, current.target, url=source)
-        updates[CONF_SOURCE_URL] = source
-    if prepared is not None:
-        diff = prepared.text
-        dropped = list(prepared.dropped)
+    prepared, source_url = await editing.async_load_replacement(
+        hass,
+        current,
+        # Unlike the form, a service call leaves out a link it isn't changing.
+        url=call.data.get(CONF_SOURCE_URL, "").strip() or current.source_url or "",
+        refetch=call.data.get(CONF_REFETCH, False),
+        pasted=_pasted(call.data.get(CONF_DIFF, "")),
+    )
+    updates: dict[str, object | None] = {CONF_SOURCE_URL: source_url}
     if CONF_VERSIONS in call.data:
         updates[CONF_VERSIONS] = call.data[CONF_VERSIONS].strip()
     if CONF_DESCRIPTION in call.data:
         updates[CONF_DESCRIPTION] = call.data[CONF_DESCRIPTION].strip() or None
     if CONF_AUTO_RESTART in call.data:
         updates[CONF_AUTO_RESTART] = call.data[CONF_AUTO_RESTART]
-    await editing.async_save(manager, name, updates, diff)
+    await editing.async_save(manager, name, updates, prepared.text if prepared else None)
+    dropped: list[JsonValueType] = list(prepared.dropped) if prepared else []
     return {"sets": {name: manager.describe(name)}, "dropped": dropped}
 
 
 async def _remove(call: ServiceCall) -> None:
     manager = _manager(call.hass)
     name: str = call.data[ATTR_NAME]
-    subentry = _require_ui_set(manager, name)
-    async with manager.edit_lock:
-        # Before the subentry goes, so a set that can't be reverted is reported, not just
-        # logged the way removing it from the UI does.
-        await manager.async_remove_set(name)
-    call.hass.config_entries.async_remove_subentry(manager.entry, subentry.subentry_id)
+    _require_ui_set(manager, name)
+    await manager.async_remove_ui_set(name)
 
 
 def _pasted(text: str) -> str:

@@ -12,7 +12,7 @@ from homeassistant.config_entries import (
     SubentryFlowResult,
 )
 from homeassistant.const import CONF_DESCRIPTION, CONF_NAME, CONF_TARGET
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
     FileSelector,
@@ -109,8 +109,13 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
             url = user_input.get(CONF_SOURCE_URL, "").strip()
             try:
                 await editing.async_check_new_name(manager, name)
-                self._prepared = await _Local.from_input(user_input).async_load(
-                    self.hass, target, url or None
+                local = _Local.from_input(user_input)
+                self._prepared = await editing.async_load_diff(
+                    self.hass,
+                    target,
+                    url=url or None,
+                    pasted=local.pasted,
+                    file_id=local.file_id,
                 )
             except EditError as err:
                 errors[err.field] = err.key
@@ -173,7 +178,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                     title=self._name, data={CONF_NAME: self._name}, unique_id=self._name
                 )
 
-        suggested = user_input or {CONF_VERSIONS: f"=={self._installed}" if self._installed else ""}
+        suggested = user_input or {CONF_VERSIONS: editing.default_versions(self._installed)}
         return self.async_show_form(
             step_id="details",
             data_schema=self.add_suggested_values_to_schema(_DETAILS_SCHEMA, suggested),
@@ -206,23 +211,22 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
         errors: dict[str, str] = {}
         detail = ""
         if user_input is not None:
-            url = user_input.get(CONF_SOURCE_URL, "").strip()
             local = _Local.from_input(user_input)
-            # The link is only fetched on request; changing it counts as a request.
-            refetch = user_input.get(CONF_REFETCH, False) or (url and url != current.source_url)
             try:
-                if refetch and not url:
-                    raise EditError("no_url", CONF_SOURCE_URL)
-                diff = None
-                if refetch or local:
-                    prepared = await local.async_load(
-                        self.hass, current.target, url if refetch else None
-                    )
-                    diff = prepared.text
-                # A pasted or uploaded diff no longer matches the link, and refetching
-                # would discard it.
-                source_url = None if local else url or None
-                await editing.async_save(manager, name, _settings(user_input, source_url), diff)
+                prepared, source_url = await editing.async_load_replacement(
+                    self.hass,
+                    current,
+                    url=user_input.get(CONF_SOURCE_URL, "").strip(),
+                    refetch=user_input.get(CONF_REFETCH, False),
+                    pasted=local.pasted,
+                    file_id=local.file_id,
+                )
+                await editing.async_save(
+                    manager,
+                    name,
+                    _settings(user_input, source_url),
+                    prepared.text if prepared else None,
+                )
             except EditError as err:
                 errors[err.field] = err.key
                 detail = err.detail
@@ -274,16 +278,6 @@ class _Local:
     def from_input(cls, user_input: dict[str, Any]) -> _Local:
         pasted = user_input.get(CONF_DIFF, "")
         return cls(pasted if pasted.strip() else "", user_input.get(CONF_DIFF_FILE, ""))
-
-    def __bool__(self) -> bool:
-        return bool(self.pasted or self.file_id)
-
-    async def async_load(
-        self, hass: HomeAssistant, target: str, fetch_url: str | None
-    ) -> PreparedDiff:
-        return await editing.async_load_diff(
-            hass, target, url=fetch_url, pasted=self.pasted, file_id=self.file_id
-        )
 
 
 def _without_file(user_input: dict[str, Any] | None) -> dict[str, Any]:

@@ -19,11 +19,12 @@ from custom_components.patch_manager.const import DOMAIN, SUBENTRY_PATCH_SET
 from .helpers import (
     CLIENT,
     FIX_DIFF,
-    FIXTURES,
+    ORIGINAL,
+    client_text,
     install_acme,
+    rename_diff,
     setup_entry,
     state_of,
-    unified,
 )
 
 SENSOR = "sensor.patch_retry_fix"
@@ -37,7 +38,6 @@ README_SECTION = (
     "-old\n"
     "+new\n"
 )
-ORIGINAL = (FIXTURES / "v1.1.0" / "client.py").read_text()
 
 
 async def add_set(hass: HomeAssistant, entry: MockConfigEntry, **source: str) -> dict[str, object]:
@@ -58,17 +58,6 @@ async def add_set(hass: HomeAssistant, entry: MockConfigEntry, **source: str) ->
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     return dict(details)
-
-
-def client_text(config_dir: Path) -> str:
-    return (config_dir / CLIENT).read_text()
-
-
-def rename_diff(old: str, new: str) -> str:
-    """A git diff for Acme v1.1.0 that renames one string."""
-    after = ORIGINAL.replace(old, new, 1)
-    assert after != ORIGINAL
-    return f"diff --git a/{CLIENT} b/{CLIENT}\n" + unified(ORIGINAL, after)
 
 
 @pytest.mark.parametrize(

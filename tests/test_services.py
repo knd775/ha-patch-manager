@@ -14,25 +14,21 @@ import yaml
 from custom_components.patch_manager.const import DOMAIN
 
 from .helpers import (
-    CLIENT,
     FIX_DIFF,
-    FIXTURES,
+    ORIGINAL,
+    client_text,
     dig,
     install_acme,
+    rename_diff,
     setup_entry,
     state_of,
-    unified,
     write_patch_set,
 )
 
-ORIGINAL = (FIXTURES / "v1.1.0" / "client.py").read_text()
 FIX = FIX_DIFF.read_text()
+KEY = 'error_key = "unexpected_response"'
+STALE_DIFF = rename_diff(KEY, 'error_key = "x"').replace("class UnexpectedResponse", "class Other")
 FIX_URL = "https://example.com/fix.diff"
-
-
-def rename_diff(new_key: str) -> str:
-    after = ORIGINAL.replace('error_key = "unexpected_response"', f'error_key = "{new_key}"', 1)
-    return f"diff --git a/{CLIENT} b/{CLIENT}\n" + unified(ORIGINAL, after)
 
 
 async def call(hass: HomeAssistant, service: str, **data: Any) -> JsonValueType:
@@ -40,10 +36,6 @@ async def call(hass: HomeAssistant, service: str, **data: Any) -> JsonValueType:
         DOMAIN, service, data, blocking=True, return_response=service not in ("remove", "reload")
     )
     return dict(response) if response is not None else None
-
-
-def client_text(config_dir: Path) -> str:
-    return (config_dir / CLIENT).read_text()
 
 
 def settings(config_dir: Path, name: str = "fix") -> dict[str, object]:
@@ -93,7 +85,11 @@ async def test_create_applies_and_shows_in_the_ui(
         ({"source_url": FIX_URL}, "one_source"),
         # Written against text the installed release doesn't have.
         (
-            {"diff": rename_diff("x").replace("class UnexpectedResponse", "class Other")},
+            {
+                "diff": rename_diff(KEY, 'error_key = "x"').replace(
+                    "class UnexpectedResponse", "class Other"
+                )
+            },
             "does_not_apply",
         ),
         ({"versions": "1.1"}, "invalid_versions"),
@@ -150,7 +146,9 @@ async def test_update_replaces_the_diff(
     aioclient_mock.get(FIX_URL, text=FIX_DIFF.read_text())
     await call(hass, "create", name="fix", target="acme", source_url=FIX_URL)
 
-    response = await call(hass, "update", name="fix", diff=rename_diff("replaced"))
+    response = await call(
+        hass, "update", name="fix", diff=rename_diff(KEY, 'error_key = "replaced"')
+    )
 
     assert dig(response, "sets", "fix", "state") == "applied"
     text = client_text(config_dir)

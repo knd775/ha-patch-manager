@@ -50,6 +50,7 @@ tools. Sets written by hand under /config/patches/ can be read, checked, applied
 
 _NAME = probatio.Required(ATTR_NAME, description="The patch set's name.")
 _NAMES = probatio.Optional(ATTR_NAME, description="Patch set names. Leave out for every set.")
+_NAMES_ONLY: dict[probatio.Marker, object] = {_NAMES: probatio.All(cv.ensure_list, [str])}
 _DIFF = probatio.Optional(
     CONF_DIFF,
     description=(
@@ -85,7 +86,7 @@ class PatchManagerAPI(llm.API):
 
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
         return llm.APIInstance(
-            api=self, api_prompt=API_PROMPT, llm_context=llm_context, tools=_tools()
+            api=self, api_prompt=API_PROMPT, llm_context=llm_context, tools=list(_TOOLS)
         )
 
 
@@ -102,7 +103,7 @@ def _tools() -> list[llm.Tool]:
             SERVICE_CHECK,
             "List patch sets and their status. Checks each set against the installed files "
             "without writing anything.",
-            {_NAMES: probatio.All(cv.ensure_list, [str])},
+            _NAMES_ONLY,
             _READ_ONLY,
         ),
         _ServiceTool(
@@ -161,7 +162,7 @@ def _tools() -> list[llm.Tool]:
             "apply_patch_sets",
             SERVICE_APPLY,
             "Apply pending patch sets, including ones that were reverted.",
-            {_NAMES: probatio.All(cv.ensure_list, [str])},
+            _NAMES_ONLY,
             llm.ToolAnnotations(destructive=False, idempotent=True, open_world=False),
         ),
         _ServiceTool(
@@ -169,7 +170,7 @@ def _tools() -> list[llm.Tool]:
             SERVICE_REVERT,
             "Restore the files a patch set changed. It stays unapplied until applied again or "
             "the target is updated.",
-            {_NAMES: probatio.All(cv.ensure_list, [str])},
+            _NAMES_ONLY,
             llm.ToolAnnotations(idempotent=True, open_world=False),
         ),
     ]
@@ -243,3 +244,7 @@ class ListIntegrationsTool(llm.Tool):
                 ]
             }
         )
+
+
+# The tools keep no per-request state, so one set serves every request.
+_TOOLS = _tools()
