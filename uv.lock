@@ -1195,7 +1195,7 @@ wheels = [
 
 [[package]]
 name = "ha-patch-manager"
-version = "0.2.0b3"
+version = "0.2.0b4"
 source = { virtual = "." }
 
 [package.dev-dependencies]
