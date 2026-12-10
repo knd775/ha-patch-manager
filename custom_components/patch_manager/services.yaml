@@ -20,3 +20,77 @@ revert:
         text:
           multiple: true
 reload:
+get:
+  fields:
+    name:
+      required: true
+      example: my_fix
+      selector:
+        text:
+create:
+  fields:
+    name:
+      required: true
+      example: my_fix
+      selector:
+        text:
+    target:
+      required: true
+      example: my_integration
+      selector:
+        text:
+    diff:
+      selector:
+        text:
+          multiline: true
+    source_url:
+      selector:
+        text:
+          type: url
+    versions:
+      example: ">=1.4,<1.6"
+      selector:
+        text:
+    description:
+      selector:
+        text:
+    auto_restart:
+      default: false
+      selector:
+        boolean:
+update:
+  fields:
+    name:
+      required: true
+      example: my_fix
+      selector:
+        text:
+    diff:
+      selector:
+        text:
+          multiline: true
+    source_url:
+      selector:
+        text:
+          type: url
+    refetch:
+      default: false
+      selector:
+        boolean:
+    versions:
+      example: ">=1.4,<1.6"
+      selector:
+        text:
+    description:
+      selector:
+        text:
+    auto_restart:
+      selector:
+        boolean:
+remove:
+  fields:
+    name:
+      required: true
+      example: my_fix
+      selector:
+        text:

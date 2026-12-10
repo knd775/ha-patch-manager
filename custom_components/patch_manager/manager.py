@@ -14,7 +14,7 @@ from typing import Any, TypedDict
 from urllib.parse import quote
 
 import aiohttp
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_NAME, EVENT_LOGBOOK_ENTRY
 from homeassistant.core import (
     CALLBACK_TYPE,
@@ -371,6 +371,33 @@ class PatchManager:
         self._dirty = True
         await self.async_reload()
 
+    def ui_subentry(self, name: str) -> ConfigSubentry | None:
+        """The subentry of a set added from the UI or a service; None for one written by hand."""
+        return self._ui_subentries().get(name)
+
+    def _ui_subentries(self) -> dict[str, ConfigSubentry]:
+        return {
+            name: subentry
+            for subentry in self.entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_PATCH_SET
+            and isinstance(name := subentry.data.get(CONF_NAME), str)
+        }
+
+    async def async_remove_ui_set(self, name: str) -> None:
+        """Remove a set and its subentry, raising if it can't be reverted.
+
+        Removing the subentry from the UI only logs that failure, since the subentry is
+        already gone by then.
+        """
+        async with self.edit_lock:
+            if (subentry := self.ui_subentry(name)) is None:
+                return  # Removed from the UI while this waited for the lock.
+            await self.async_remove_set(name)
+            # Forgotten first, so the subentry listener doesn't remove the set a second time.
+            self._stored.managed = [n for n in self._stored.managed if n != name]
+            await self._store.async_save(self._stored.to_storage())
+            self.hass.config_entries.async_remove_subentry(self.entry, subentry.subentry_id)
+
     async def _async_entry_updated(self, _hass: HomeAssistant, _entry: ConfigEntry) -> None:
         await self._async_sync_subentries()
 
@@ -380,12 +407,7 @@ class PatchManager:
             await self._async_sync_subentries_locked()
 
     async def _async_sync_subentries_locked(self) -> None:
-        current = sorted(
-            name
-            for subentry in self.entry.subentries.values()
-            if subentry.subentry_type == SUBENTRY_PATCH_SET
-            and isinstance(name := subentry.data.get(CONF_NAME), str)
-        )
+        current = sorted(self._ui_subentries())
         for name in self._stored.managed:
             if name in current:
                 continue

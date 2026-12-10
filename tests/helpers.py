@@ -18,6 +18,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "acme"
 FIX_DIFF = FIXTURES / "0001-retry-unauthorized.diff"
 CLIENT = "custom_components/acme/client.py"
 MANIFEST = "custom_components/acme/manifest.json"
+ORIGINAL = (FIXTURES / "v1.1.0" / "client.py").read_text()
 
 
 async def setup_entry(hass: HomeAssistant) -> MockConfigEntry:
@@ -37,6 +38,17 @@ def unified(before: str, after: str) -> str:
         f"b/{CLIENT}",
     )
     return "".join(lines)
+
+
+def client_text(config_dir: Path) -> str:
+    return (config_dir / CLIENT).read_text()
+
+
+def rename_diff(old: str, new: str) -> str:
+    """A git diff for Acme 1.1.0 that replaces one string."""
+    after = ORIGINAL.replace(old, new, 1)
+    assert after != ORIGINAL
+    return f"diff --git a/{CLIENT} b/{CLIENT}\n" + unified(ORIGINAL, after)
 
 
 def state_of(hass: HomeAssistant, entity_id: str) -> State:
