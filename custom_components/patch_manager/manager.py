@@ -389,9 +389,9 @@ class PatchManager:
         Removing the subentry from the UI only logs that failure, since the subentry is
         already gone by then.
         """
-        if (subentry := self.ui_subentry(name)) is None:
-            raise HomeAssistantError(f"{name} wasn't added from the UI")
         async with self.edit_lock:
+            if (subentry := self.ui_subentry(name)) is None:
+                return  # Removed from the UI while this waited for the lock.
             await self.async_remove_set(name)
             # Forgotten first, so the subentry listener doesn't remove the set a second time.
             self._stored.managed = [n for n in self._stored.managed if n != name]

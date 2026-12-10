@@ -130,7 +130,7 @@ def _tools() -> list[llm.Tool]:
                 _DESCRIPTION: str,
                 _AUTO_RESTART: bool,
             },
-            llm.ToolAnnotations(destructive=False),
+            llm.ToolAnnotations(),
         ),
         _ServiceTool(
             "update_patch_set",
@@ -163,7 +163,7 @@ def _tools() -> list[llm.Tool]:
             SERVICE_APPLY,
             "Apply pending patch sets, including ones that were reverted.",
             _NAMES_ONLY,
-            llm.ToolAnnotations(destructive=False, idempotent=True, open_world=False),
+            llm.ToolAnnotations(idempotent=True, open_world=False),
         ),
         _ServiceTool(
             "revert_patch_sets",

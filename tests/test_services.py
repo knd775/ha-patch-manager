@@ -1,6 +1,7 @@
 """Reading and editing patch sets through the services."""
 
 from pathlib import Path
+import shutil
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -85,11 +86,7 @@ async def test_create_applies_and_shows_in_the_ui(
         ({"source_url": FIX_URL}, "one_source"),
         # Written against text the installed release doesn't have.
         (
-            {
-                "diff": rename_diff(KEY, 'error_key = "x"').replace(
-                    "class UnexpectedResponse", "class Other"
-                )
-            },
+            {"diff": STALE_DIFF},
             "does_not_apply",
         ),
         ({"versions": "1.1"}, "invalid_versions"),
@@ -209,3 +206,50 @@ async def test_get_returns_the_diff_text(
     with pytest.raises(ServiceValidationError) as err:
         await call(hass, "get", name="missing")
     assert err.value.translation_key == "unknown_patch_set"
+
+
+async def test_get_returns_a_diff_that_failed_to_load(
+    hass: HomeAssistant, config_dir: Path, entry: MockConfigEntry
+) -> None:
+    # Outside the target, with a Latin-1 byte the response can't carry as is.
+    path = "custom_components/other/x.py"
+    broken = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n".encode() + b"+caf\xe9\n"
+    write_patch_set(config_dir, "broken", diffs={})
+    (config_dir / "patches/broken/0001.diff").write_bytes(broken)
+    await call(hass, "reload")
+
+    response = await call(hass, "get", name="broken")
+
+    assert dig(response, "load_error")
+    text = dig(response, "diff_text", "0001.diff")
+    assert isinstance(text, str)
+    assert text.endswith("+caf�\n")
+
+
+async def test_update_with_an_empty_link_clears_it(
+    hass: HomeAssistant,
+    config_dir: Path,
+    entry: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    aioclient_mock.get(FIX_URL, text=FIX)
+    await call(hass, "create", name="fix", target="acme", source_url=FIX_URL)
+
+    await call(hass, "update", name="fix", source_url="")
+
+    assert "source_url" not in settings(config_dir)
+    assert "class Unauthorized" in client_text(config_dir)
+
+
+async def test_remove_a_set_whose_folder_was_deleted(
+    hass: HomeAssistant, config_dir: Path, entry: MockConfigEntry
+) -> None:
+    await call(hass, "create", name="fix", target="acme", diff=FIX)
+    await call(hass, "revert", name="fix")
+    shutil.rmtree(config_dir / "patches" / "fix")
+    await call(hass, "reload")
+
+    await call(hass, "remove", name="fix")
+    await hass.async_block_till_done()
+
+    assert not entry.subentries

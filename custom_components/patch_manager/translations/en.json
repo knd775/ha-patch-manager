@@ -107,6 +107,9 @@
     },
     "cannot_read_file": {
       "message": "Couldn't read the file: {detail}"
+    },
+    "versions_required": {
+      "message": "{detail}'s manifest has no version, so give versions."
     }
   },
   "services": {

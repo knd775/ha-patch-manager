@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import MappingProxyType
+from typing import NoReturn
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_DESCRIPTION, CONF_NAME, CONF_TARGET
@@ -43,7 +44,8 @@ from .manager import PatchManager
 _NAMES_SCHEMA = probatio.Schema(
     {probatio.Optional(ATTR_NAME): probatio.All(cv.ensure_list, [cv.string])}
 )
-_ONE_SCHEMA = probatio.Schema({probatio.Required(ATTR_NAME): cv.string})
+_NAME = probatio.All(cv.string, str.strip)
+_ONE_SCHEMA = probatio.Schema({probatio.Required(ATTR_NAME): _NAME})
 _SETTINGS = {
     probatio.Optional(CONF_DIFF): cv.string,
     probatio.Optional(CONF_SOURCE_URL): cv.string,
@@ -53,14 +55,14 @@ _SETTINGS = {
 }
 _CREATE_SCHEMA = probatio.Schema(
     {
-        probatio.Required(ATTR_NAME): cv.string,
+        probatio.Required(ATTR_NAME): _NAME,
         probatio.Required(CONF_TARGET): cv.string,
         **_SETTINGS,
     }
 )
 _UPDATE_SCHEMA = probatio.Schema(
     {
-        probatio.Required(ATTR_NAME): cv.string,
+        probatio.Required(ATTR_NAME): _NAME,
         probatio.Optional(CONF_REFETCH): cv.boolean,
         **_SETTINGS,
     }
@@ -112,11 +114,15 @@ def _require_known(manager: PatchManager, names: list[str]) -> None:
 def _require_ui_set(manager: PatchManager, name: str) -> None:
     _require_known(manager, [name])
     if manager.ui_subentry(name) is None:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key="edited_by_hand",
-            translation_placeholders={"name": name},
-        )
+        _refuse_hand_set(name)
+
+
+def _refuse_hand_set(name: str) -> NoReturn:
+    raise ServiceValidationError(
+        translation_domain=DOMAIN,
+        translation_key="edited_by_hand",
+        translation_placeholders={"name": name},
+    )
 
 
 async def _check(call: ServiceCall) -> ServiceResponse:
@@ -148,9 +154,7 @@ async def _get(call: ServiceCall) -> ServiceResponse:
     name: str = call.data[ATTR_NAME]
     _require_known(manager, [name])
     ps = manager.sets[name]
-    texts = await call.hass.async_add_executor_job(
-        _read_diffs, ps.folder, [diff.name for diff in ps.diffs]
-    )
+    texts = await call.hass.async_add_executor_job(_read_diffs, ps.folder)
     return {
         "name": name,
         **manager.describe(name),
@@ -165,7 +169,7 @@ async def _get(call: ServiceCall) -> ServiceResponse:
 async def _create(call: ServiceCall) -> ServiceResponse:
     hass = call.hass
     manager = _manager(hass)
-    name: str = call.data[ATTR_NAME].strip()
+    name: str = call.data[ATTR_NAME]
     target: str = call.data[CONF_TARGET]
     await editing.async_check_new_name(manager, name)
     installed = {
@@ -176,11 +180,13 @@ async def _create(call: ServiceCall) -> ServiceResponse:
     }
     if target not in installed:
         raise EditError("unknown_target", CONF_TARGET, target)
+    versions = call.data.get(CONF_VERSIONS) or editing.default_versions(installed[target])
+    if not versions:
+        raise EditError("versions_required", CONF_VERSIONS, target)
     url = call.data.get(CONF_SOURCE_URL, "").strip() or None
     prepared = await editing.async_load_diff(
         hass, target, url=url, pasted=_pasted(call.data.get(CONF_DIFF, ""))
     )
-    versions = call.data.get(CONF_VERSIONS) or editing.default_versions(installed[target])
     await editing.async_save(
         manager,
         name,
@@ -220,8 +226,13 @@ async def _update(call: ServiceCall) -> ServiceResponse:
     prepared, source_url = await editing.async_load_replacement(
         hass,
         current,
-        # Unlike the form, a service call leaves out a link it isn't changing.
-        url=call.data.get(CONF_SOURCE_URL, "").strip() or current.source_url or "",
+        # Unlike the form, a service call leaves out a link it isn't changing; an empty one
+        # clears it.
+        url=(
+            call.data[CONF_SOURCE_URL].strip()
+            if CONF_SOURCE_URL in call.data
+            else current.source_url or ""
+        ),
         refetch=call.data.get(CONF_REFETCH, False),
         pasted=_pasted(call.data.get(CONF_DIFF, "")),
     )
@@ -240,7 +251,10 @@ async def _update(call: ServiceCall) -> ServiceResponse:
 async def _remove(call: ServiceCall) -> None:
     manager = _manager(call.hass)
     name: str = call.data[ATTR_NAME]
-    _require_ui_set(manager, name)
+    # Not _require_ui_set: a set whose folder was deleted by hand can still be removed.
+    if manager.ui_subentry(name) is None:
+        _require_known(manager, [name])
+        _refuse_hand_set(name)
     await manager.async_remove_ui_set(name)
 
 
@@ -248,5 +262,11 @@ def _pasted(text: str) -> str:
     return text if text.strip() else ""
 
 
-def _read_diffs(folder: Path, names: list[str]) -> JsonObjectType:
-    return {name: patchset.decode_diff((folder / name).read_bytes()) for name in names}
+def _read_diffs(folder: Path) -> JsonObjectType:
+    # Every file, not just the ones that loaded: a broken diff is the one worth reading.
+    # Responses must be valid UTF-8, so bytes that aren't come back as U+FFFD.
+    return {
+        path.name: path.read_bytes().decode("utf-8", "replace")
+        for path in sorted(folder.glob("*.diff"))
+        if path.is_file()
+    }
