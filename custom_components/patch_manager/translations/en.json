@@ -62,6 +62,51 @@
     },
     "unknown_patch_set": {
       "message": "Unknown patch set(s): {names}."
+    },
+    "edited_by_hand": {
+      "message": "{name} was written by hand under /config/patches/. Edit or delete its folder there instead."
+    },
+    "unreadable": {
+      "message": "The patch set can't be read: {detail}"
+    },
+    "unknown_target": {
+      "message": "{detail} isn't a custom integration installed under /config/custom_components/."
+    },
+    "invalid_name": {
+      "message": "Patch set names use only letters, digits, `_`, `.` and `-`, and start with a letter, digit or `_`."
+    },
+    "name_exists": {
+      "message": "A patch set with this name already exists."
+    },
+    "no_source": {
+      "message": "Give a diff or a source_url."
+    },
+    "one_source": {
+      "message": "Give a diff or a source_url, not both."
+    },
+    "no_url": {
+      "message": "The patch set has no source_url to fetch from."
+    },
+    "cannot_fetch": {
+      "message": "Couldn't download the diff: {detail}"
+    },
+    "invalid_diff": {
+      "message": "The diff can't be used: {detail}"
+    },
+    "no_target_changes": {
+      "message": "The diff doesn't change anything under {detail}."
+    },
+    "invalid_versions": {
+      "message": "Not a valid version specifier."
+    },
+    "save_failed": {
+      "message": "Couldn't save the patch set: {detail}"
+    },
+    "does_not_apply": {
+      "message": "The diff doesn't apply to the installed version, so nothing was changed: {detail}"
+    },
+    "cannot_read_file": {
+      "message": "Couldn't read the file: {detail}"
     }
   },
   "services": {
@@ -98,6 +143,94 @@
     "reload": {
       "name": "Reload",
       "description": "Re-reads the patches folder and checks every set."
+    },
+    "get": {
+      "name": "Get",
+      "description": "Returns one patch set's status, settings and diff text.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "The patch set's name."
+        }
+      }
+    },
+    "create": {
+      "name": "Create",
+      "description": "Adds a patch set, as the add form does, and applies it. Nothing is written if the diff doesn't apply.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "A name for the patch set, which is also its folder under /config/patches/."
+        },
+        "target": {
+          "name": "Target",
+          "description": "The domain of the integration to patch, its folder under custom_components/."
+        },
+        "diff": {
+          "name": "Diff",
+          "description": "A unified diff in git format. Parts for files outside custom_components/<target>/ are dropped. Give this or a link, not both."
+        },
+        "source_url": {
+          "name": "Link",
+          "description": "Where to fetch the diff from: a GitHub pull request, commit or compare page, or a raw .diff or .patch URL."
+        },
+        "versions": {
+          "name": "Versions",
+          "description": "A PEP 440 specifier the target's version must match, such as >=1.4,<1.6. Defaults to the installed version exactly."
+        },
+        "description": {
+          "name": "Description",
+          "description": "What the patch set fixes."
+        },
+        "auto_restart": {
+          "name": "Restart automatically",
+          "description": "Restart Home Assistant after the set is applied."
+        }
+      }
+    },
+    "update": {
+      "name": "Update",
+      "description": "Changes a patch set added from the UI or with the create service. Fields left out keep their values. A new diff replaces the old one, which is reverted first.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "The patch set's name."
+        },
+        "diff": {
+          "name": "Diff",
+          "description": "A unified diff in git format. Parts for files outside custom_components/<target>/ are dropped. Give this or a link, not both."
+        },
+        "source_url": {
+          "name": "Link",
+          "description": "Where to fetch the diff from: a GitHub pull request, commit or compare page, or a raw .diff or .patch URL."
+        },
+        "versions": {
+          "name": "Versions",
+          "description": "A PEP 440 specifier the target's version must match, such as >=1.4,<1.6."
+        },
+        "description": {
+          "name": "Description",
+          "description": "What the patch set fixes."
+        },
+        "auto_restart": {
+          "name": "Restart automatically",
+          "description": "Restart Home Assistant after the set is applied."
+        },
+        "refetch": {
+          "name": "Refetch",
+          "description": "Fetch the diff again from the set's link."
+        }
+      }
+    },
+    "remove": {
+      "name": "Remove",
+      "description": "Reverts a patch set added from the UI or with the create service, then deletes it.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "The patch set's name."
+        }
+      }
     }
   },
   "config_subentries": {

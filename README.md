@@ -138,9 +138,18 @@ restart loop. Every apply and revert adds a logbook entry.
 | `patch_manager.apply` | Applies pending sets. |
 | `patch_manager.revert` | Restores the backed-up originals. See below for when it refuses. |
 | `patch_manager.reload` | Re-reads `/config/patches` and checks every set. It doesn't apply anything. |
+| `patch_manager.get` | Returns one set's status, settings and diff text. |
+| `patch_manager.create` | Adds a set the way the add form does, from `diff` text or a `source_url`, and applies it. |
+| `patch_manager.update` | Changes a set's diff, link, `versions`, `description` or `auto_restart`. Fields you leave out keep their values. |
+| `patch_manager.remove` | Reverts a set and deletes it. |
 
 `check`, `apply` and `revert` take an optional `name` (one or more set folder names); without
-it they act on every set. All four services are admin-only.
+it they act on every set. The others take a single `name`. Every service is admin-only.
+
+`create` checks the diff against the installed files before it writes anything, the same as
+the form. Without `versions`, the set is pinned to the installed version. Sets it adds show up
+under the integration like ones added from the UI. `update` and `remove` only work on those
+sets; edit a folder you wrote by hand directly.
 
 Revert rules:
 
@@ -153,6 +162,25 @@ Revert rules:
   refuses.
 - A reverted set stays reverted across restarts, so startup and Marketplace-update triggers leave it
   alone. It comes back when you call `apply` or when the target's version changes.
+
+## AI agents and MCP
+
+Patch Manager registers an LLM API called "Patch Manager" whose tools call the services above:
+
+- `list_integrations`
+- `list_patch_sets`
+- `get_patch_set`
+- `create_patch_set`
+- `update_patch_set`
+- `remove_patch_set`
+- `apply_patch_sets`
+- `revert_patch_sets`
+
+To give an MCP client these tools, open the Model Context Protocol Server integration's
+options and select Patch Manager alongside Assist. A conversation agent can use them the
+same way. The tools only run for admin users. Applying a set restarts Home Assistant only when
+the set has `auto_restart` on, as it does from the UI. In the MCP Server's read-only mode,
+clients only see `list_integrations`, `list_patch_sets` and `get_patch_set`.
 
 ## Diagnostics
 
