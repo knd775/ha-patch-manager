@@ -38,7 +38,18 @@
     },
     "restart_required": {
       "title": "Restart to load patch set {name}",
-      "description": "Patch set **{name}** changed files in {target} {version} after it was loaded. Restart Home Assistant for the changes to take effect."
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Restart to load patch set {name}",
+            "description": "Patch set **{name}** changed files in {target} {version} after it was loaded. Restart Home Assistant for the changes to take effect.\n\nSubmit to restart now."
+          }
+        },
+        "abort": {
+          "restart_failed": "Home Assistant refused to restart: {detail}",
+          "issue_gone": "This repair no longer applies."
+        }
+      }
     },
     "restart_loop": {
       "title": "Patch set {name} keeps being re-applied",

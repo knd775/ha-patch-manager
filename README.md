@@ -117,7 +117,8 @@ written:
   If the same set (same diffs, same target version) needs applying again after the restart it
   triggered, something is undoing the patch on every boot. Patch Manager doesn't restart a
   second time and raises a "keeps being re-applied" repair issue instead.
-- otherwise, it raises a "restart needed" repair issue.
+- otherwise, it raises a "restart needed" repair issue. Submitting the repair restarts Home
+  Assistant.
 
 ## Status
 

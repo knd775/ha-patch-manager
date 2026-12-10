@@ -7,11 +7,13 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 from homeassistant import config_entries
+from homeassistant.components.repairs import repairs_flow_manager
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.setup import async_setup_component
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -188,6 +190,55 @@ async def test_restart_needed_raises_repair(
     assert state_of(hass, SENSOR).attributes["restart_required"] is True
     assert issue_ids(hass) == {"localthings_restart_required"}
     assert restarts == []
+
+
+async def fix_restart_issue(hass: HomeAssistant) -> dict[str, object]:
+    """Open the restart repair and submit it, as the Repairs dashboard does."""
+    assert await async_setup_component(hass, "repairs", {})
+    flows = repairs_flow_manager(hass)
+    assert flows is not None
+    result = await flows.async_init(DOMAIN, data={"issue_id": "localthings_restart_required"})
+    assert result["type"] is FlowResultType.FORM
+    assert result["description_placeholders"] == {
+        "name": "localthings",
+        "target": "localthings",
+        "version": "0.41.0",
+    }
+    return dict(await flows.async_configure(result["flow_id"], {}))
+
+
+async def test_restart_repair_restarts(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+    restarts = async_mock_service(hass, "homeassistant", "restart")
+    await setup_entry(hass)
+
+    result = await fix_restart_issue(hass)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert len(restarts) == 1
+
+
+async def test_restart_repair_reports_a_refused_restart(
+    hass: HomeAssistant, config_dir: Path, target_loaded: None
+) -> None:
+    install_localthings(config_dir)
+    write_patch_set(config_dir)
+
+    async def refuse(call: object) -> None:
+        raise HomeAssistantError("configuration.yaml is invalid")
+
+    hass.services.async_register("homeassistant", "restart", refuse)
+    await setup_entry(hass)
+
+    result = await fix_restart_issue(hass)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "restart_failed"
+    assert result["description_placeholders"] == {"detail": "configuration.yaml is invalid"}
+    assert issue_ids(hass) == {"localthings_restart_required"}
 
 
 async def test_restart_issue_survives_entry_reload(

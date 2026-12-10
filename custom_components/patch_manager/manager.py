@@ -439,6 +439,12 @@ class PatchManager:
             _LOGGER.warning("Restarting Home Assistant to load patched files")
             self.entry.async_on_unload(async_at_started(self.hass, self._async_restart))
 
+    async def async_restart_now(self) -> None:
+        """Restart for the sets waiting on one. Raises HomeAssistantError if it's refused."""
+        await self.hass.services.async_call("homeassistant", "restart", blocking=True)
+        # Home Assistant is stopping; nothing should schedule another restart this boot.
+        self._boot.restart_requested = True
+
     async def _async_restart(self, _hass: HomeAssistant) -> None:
         try:
             await self.hass.services.async_call("homeassistant", "restart", blocking=True)
@@ -832,7 +838,7 @@ class PatchManager:
                 self.hass,
                 DOMAIN,
                 issue_id,
-                is_fixable=False,
+                is_fixable=suffix == ISSUE_RESTART_REQUIRED,
                 severity=ir.IssueSeverity.WARNING
                 if suffix == ISSUE_RESTART_REQUIRED
                 else ir.IssueSeverity.ERROR,
