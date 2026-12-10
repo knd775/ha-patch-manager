@@ -76,13 +76,16 @@ class TestParse:
         assert apply("a\n\nb\n", diff) == "a\n\nB\n"
 
     def test_trailing_blank_context_trimmed_by_a_form(self) -> None:
-        before = "a\nb\n\n\n"
-        after = "a\nB\n\n\n"
+        before = "x\ny\nz\nb\n\n\n"
+        after = "x\ny\nz\nB\n\n\n"
         trimmed = make_diff(before, after).rstrip()
         assert apply(before, trimmed) == after
         # The missing lines are taken as blank, so other content doesn't match.
         with pytest.raises(HunkMismatch):
-            apply("a\nb\nc\nd\n", trimmed)
+            apply("x\ny\nz\nb\nc\nd\n", trimmed)
+        # At the start of a file there's no leading context to compare against.
+        at_start = make_diff("a\n\n\n\nb\n", "A\n\n\n\nb\n").rstrip()
+        assert apply("a\n\n\n\nb\n", at_start) == "A\n\n\n\nb\n"
 
     def test_timestamps_after_tab_are_dropped(self) -> None:
         diff = "--- a/c/x/f\t2024-01-01 00:00:00\n+++ b/c/x/f\t2024-01-02\n@@ -1 +1 @@\n-a\n+b\n"
@@ -104,6 +107,10 @@ class TestParse:
             ("", "no file changes"),
             ("just some text\n", "no file changes"),
             ("--- a/c/x/f\n+++ b/c/x/f\n@@ -1,3 +1,3 @@\n a\n-b\n", "truncated"),
+            # Cut off before the change: padding with blank context would make a no-op.
+            ("--- a/c/x/f\n+++ b/c/x/f\n@@ -1,3 +1,3 @@\n a\n\n", "truncated"),
+            # Cut off after more trailing context than the leading context allows.
+            ("--- a/c/x/f\n+++ b/c/x/f\n@@ -2,4 +2,4 @@\n a\n-b\n+B\n c\n", "truncated"),
             ("--- a/c/x/f\n+++ b/c/x/f\n@@ -1,1 +1,2 @@\n a\n b\n", "don't match"),
             ("--- a/c/x/f\n+++ b/c/x/f\n@@ -1 +1 @@\n*a\n", "unexpected line"),
             ("--- a/c/x/f\n+++ b/c/x/f\n@@ bogus @@\n", "malformed"),

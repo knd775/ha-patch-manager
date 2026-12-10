@@ -207,10 +207,10 @@ def _parse_hunk(lines: list[str], i: int) -> tuple[Hunk, int]:
     while old_left > 0 or new_left > 0:
         if i < len(lines):
             line = lines[i]
-        elif old_left == new_left:
-            # Only context is missing at the end of the text. Pasting through a form
-            # trims trailing whitespace, which removes blank context lines (" "). If the
-            # missing lines weren't blank, the context check when applying refuses it.
+        elif old_left == new_left and _trimmed_context_fits(body, old_left, old_start):
+            # Pasting through a form trims trailing whitespace, which removes blank
+            # context lines (" ") from the end. If the missing lines weren't blank, the
+            # context check when applying refuses it.
             line = ""
         else:
             raise DiffParseError(f"truncated hunk: {header}")
@@ -248,6 +248,18 @@ def _parse_hunk(lines: list[str], i: int) -> tuple[Hunk, int]:
         lines=tuple((tag, text) for tag, text in body),
     )
     return hunk, i
+
+
+def _trimmed_context_fits(body: list[list[str]], missing: int, old_start: int) -> bool:
+    """Whether `missing` lines at the end of a hunk can be trailing context.
+
+    Trailing context is at most as long as leading context, except in a hunk at the
+    start of a file. A cut-off diff usually breaks this, or leaves a hunk with no changes.
+    """
+    changes = [n for n, (tag, _) in enumerate(body) if tag != " "]
+    if not changes:
+        return False
+    return old_start <= 1 or len(body) - changes[-1] - 1 + missing <= changes[0]
 
 
 def _drop_newline(body: list[list[str]], header: str) -> None:
