@@ -1,13 +1,16 @@
 """Adding, editing and removing patch sets from the UI."""
 
+from io import BytesIO
 from pathlib import Path
 
+import aiohttp
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 import yaml
 
 from custom_components.patch_manager import patchset
@@ -134,10 +137,78 @@ async def test_add_from_github_keeps_only_the_target(
     assert state_of(hass, SENSOR).state == "applied"
 
 
+async def upload(
+    hass_client: ClientSessionGenerator, name: str, content: str, encoding: str = "utf-8"
+) -> str:
+    """Upload a file the way the frontend's file picker does, returning its id."""
+    client = await hass_client()
+    form = aiohttp.FormData()
+    form.add_field("file", BytesIO(content.encode(encoding)), filename=name)
+    response = await client.post("/api/file_upload", data=form)
+    assert response.status == 200
+    file_id: str = (await response.json())["file_id"]
+    return file_id
+
+
+@pytest.mark.parametrize(
+    ("encoding", "newline"),
+    [
+        ("utf-8", "\n"),
+        # What `git diff > fix.patch` writes in Windows PowerShell 5.
+        ("utf-16", "\r\n"),
+        ("utf-8-sig", "\r\n"),
+    ],
+)
+async def test_add_from_an_uploaded_file(
+    hass: HomeAssistant,
+    config_dir: Path,
+    hass_client: ClientSessionGenerator,
+    encoding: str,
+    newline: str,
+) -> None:
+    install_localthings(config_dir)
+    entry = await setup_entry(hass)
+    content = OWNER_UUID_DIFF.read_text().replace("\n", newline)
+    file_id = await upload(hass_client, "fix.patch", content, encoding)
+
+    await add_set(hass, entry, diff_file=file_id)
+
+    assert "class DeviceUnauthorized" in config_flow_text(config_dir)
+    assert state_of(hass, SENSOR).state == "applied"
+
+
+async def test_a_file_replaces_the_diff_and_clears_the_link(
+    hass: HomeAssistant,
+    config_dir: Path,
+    aioclient_mock: AiohttpClientMocker,
+    hass_client: ClientSessionGenerator,
+) -> None:
+    install_localthings(config_dir)
+    entry = await setup_entry(hass)
+    aioclient_mock.get(PR_DIFF_URL, text=OWNER_UUID_DIFF.read_text())
+    await add_set(hass, entry, source_url=PR_URL)
+    replacement = rename_diff('error_key = "unexpected_response"', 'error_key = "from_file"')
+    file_id = await upload(hass_client, "fix.diff", replacement)
+
+    result = await reconfigure(hass, entry, source_url=PR_URL, diff_file=file_id)
+    assert result["reason"] == "reconfigure_successful"
+
+    text = config_flow_text(config_dir)
+    assert 'error_key = "from_file"' in text
+    assert "class DeviceUnauthorized" not in text
+    folder = config_dir / "patches" / "owner_uuid"
+    assert "source_url" not in yaml.safe_load((folder / "patch.yaml").read_text())
+
+
 @pytest.mark.parametrize(
     ("source", "error"),
     [
         ({"source_url": PR_URL, "diff": "x"}, {"base": "one_source"}),
+        # Refused before the upload is read, so the id needn't exist.
+        (
+            {"diff": "x", "diff_file": "00000000-0000-0000-0000-000000000000"},
+            {"base": "one_source"},
+        ),
         ({}, {"base": "no_source"}),
         ({"diff": README_SECTION}, {"base": "no_target_changes"}),
     ],

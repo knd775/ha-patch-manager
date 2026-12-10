@@ -29,6 +29,11 @@ from .diff import DiffError, FilePatch, HunkMismatch, apply_file_patch, parse_di
 _ENCODING = "utf-8"
 _ERRORS = "surrogateescape"
 
+
+def decode_diff(data: bytes) -> str:
+    return data.decode(_ENCODING, _ERRORS)
+
+
 _NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 _DOMAIN = re.compile(r"^[a-z0-9_]+$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")

@@ -1,8 +1,11 @@
 """Config flow for Patch Manager, plus the subentry flow that adds patch sets from the UI."""
 
+import codecs
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from homeassistant.components.file_upload import process_uploaded_file
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigEntryState,
@@ -16,6 +19,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    FileSelector,
+    FileSelectorConfig,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -30,6 +35,7 @@ from . import patchset
 from .const import (
     CONF_AUTO_RESTART,
     CONF_DIFF,
+    CONF_DIFF_FILE,
     CONF_REFETCH,
     CONF_SOURCE_URL,
     CONF_VERSIONS,
@@ -71,6 +77,10 @@ class _FormError(Exception):
 
 _MULTILINE = TextSelector(TextSelectorConfig(multiline=True))
 _URL = TextSelector(TextSelectorConfig(type=TextSelectorType.URL))
+# Extensions as well as types: browsers report .patch files as application/octet-stream.
+_DIFF_FILE = FileSelector(
+    FileSelectorConfig(accept=".diff,.patch,.txt,text/plain,text/x-diff,text/x-patch")
+)
 _DETAILS_SCHEMA = probatio.Schema(
     {
         probatio.Required(CONF_VERSIONS): TextSelector(),
@@ -125,7 +135,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 ):
                     raise _FormError("name_exists", CONF_NAME)
                 self._prepared = await self._async_prepare(
-                    target, url or None, user_input.get(CONF_DIFF, "")
+                    target, url or None, _Local.from_input(user_input)
                 )
             except _FormError as err:
                 errors[err.field] = err.key
@@ -136,6 +146,8 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 self._source_url = url or None
                 self._installed = next(v for d, _, v in integrations if d == target)
                 return await self.async_step_details()
+            finally:
+                await self._async_discard_upload(user_input)
 
         schema = probatio.Schema(
             {
@@ -151,11 +163,12 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 ),
                 probatio.Optional(CONF_SOURCE_URL): _URL,
                 probatio.Optional(CONF_DIFF): _MULTILINE,
+                probatio.Optional(CONF_DIFF_FILE): _DIFF_FILE,
             }
         )
         return self.async_show_form(
             step_id="user",
-            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            data_schema=self.add_suggested_values_to_schema(schema, _without_file(user_input)),
             errors=errors,
             description_placeholders={"detail": detail, "folder": PATCHES_FOLDER},
         )
@@ -219,28 +232,31 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
         detail = ""
         if user_input is not None:
             url = user_input.get(CONF_SOURCE_URL, "").strip()
-            pasted = user_input.get(CONF_DIFF, "")
+            local = _Local.from_input(user_input)
             # The link is only fetched on request; changing it counts as a request.
             refetch = user_input.get(CONF_REFETCH, False) or (url and url != current.source_url)
             try:
                 if refetch and not url:
                     raise _FormError("no_url", CONF_SOURCE_URL)
                 diff = None
-                if refetch or pasted.strip():
+                if refetch or local:
                     prepared = await self._async_prepare(
-                        current.target, url if refetch else None, pasted
+                        current.target, url if refetch else None, local
                     )
                     diff = prepared.text
-                # A pasted diff no longer matches the link, and refetching would discard it.
-                source_url = None if pasted.strip() else url or None
+                # A pasted or uploaded diff no longer matches the link, and refetching
+                # would discard it.
+                source_url = None if local else url or None
                 await _async_save(manager, name, _settings(user_input, source_url), diff)
             except _FormError as err:
                 errors[err.field] = err.key
                 detail = str(err)
             else:
                 return self.async_update_and_abort(self._get_entry(), subentry)
+            finally:
+                await self._async_discard_upload(user_input)
 
-        suggested = user_input or {
+        suggested = _without_file(user_input) or {
             CONF_SOURCE_URL: current.source_url or "",
             CONF_VERSIONS: str(current.versions),
             CONF_DESCRIPTION: current.description,
@@ -251,6 +267,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 probatio.Optional(CONF_SOURCE_URL): _URL,
                 probatio.Optional(CONF_REFETCH, default=False): BooleanSelector(),
                 probatio.Optional(CONF_DIFF): _MULTILINE,
+                probatio.Optional(CONF_DIFF_FILE): _DIFF_FILE,
                 **_DETAILS_SCHEMA.schema,
             }
         )
@@ -265,14 +282,23 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
             },
         )
 
-    async def _async_prepare(self, target: str, fetch_url: str | None, pasted: str) -> PreparedDiff:
-        """Fetch `fetch_url` or take the pasted diff, keeping only the parts for `target`."""
-        if fetch_url and pasted.strip():
+    async def _async_discard_upload(self, user_input: dict[str, Any]) -> None:
+        """Delete an upload the submit didn't read, since a form shown again asks for it again."""
+        if file_id := user_input.get(CONF_DIFF_FILE):
+            await self.hass.async_add_executor_job(_discard_upload, self.hass, file_id)
+
+    async def _async_prepare(
+        self, target: str, fetch_url: str | None, local: _Local
+    ) -> PreparedDiff:
+        """Fetch `fetch_url` or take the pasted or uploaded diff, keeping the parts for `target`."""
+        if (bool(fetch_url) + bool(local.pasted) + bool(local.file_id)) > 1:
             raise _FormError("one_source")
         if fetch_url:
             text = await _async_fetch(self.hass, fetch_url)
-        elif pasted.strip():
-            text = pasted
+        elif local.pasted:
+            text = local.pasted
+        elif local.file_id:
+            text = await self.hass.async_add_executor_job(_read_upload, self.hass, local.file_id)
         else:
             raise _FormError("no_source")
         try:
@@ -281,6 +307,59 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
             raise _FormError("no_target_changes", detail=f"custom_components/{target}/") from err
         except (DiffError, patchset.PathRefused) as err:
             raise _FormError("invalid_diff", detail=str(err)) from err
+
+
+@dataclass(frozen=True)
+class _Local:
+    """A diff given in the form itself: pasted text or an uploaded file."""
+
+    pasted: str
+    file_id: str
+
+    @classmethod
+    def from_input(cls, user_input: dict[str, Any]) -> _Local:
+        pasted = user_input.get(CONF_DIFF, "")
+        return cls(pasted if pasted.strip() else "", user_input.get(CONF_DIFF_FILE, ""))
+
+    def __bool__(self) -> bool:
+        return bool(self.pasted or self.file_id)
+
+
+def _without_file(user_input: dict[str, Any] | None) -> dict[str, Any]:
+    # Reading an upload deletes it, so a form shown again needs the file chosen again.
+    return {k: v for k, v in (user_input or {}).items() if k != CONF_DIFF_FILE}
+
+
+def _read_upload(hass: HomeAssistant, file_id: str) -> str:
+    try:
+        with process_uploaded_file(hass, file_id) as path, path.open("rb") as handle:
+            # Twice the limit, for UTF-16; checked on the text below.
+            data = handle.read(2 * FETCH_MAX_BYTES + 1)
+    except (ValueError, OSError) as err:
+        raise _FormError("cannot_read_file", CONF_DIFF_FILE, str(err)) from err
+    utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    if len(data) > (2 if utf16 else 1) * FETCH_MAX_BYTES:
+        raise _FormError(
+            "cannot_read_file", CONF_DIFF_FILE, f"larger than {FETCH_MAX_BYTES // (1024 * 1024)} MB"
+        )
+    # Windows PowerShell 5 writes `git diff > fix.patch` as UTF-16 with CRLF endings.
+    if utf16:
+        text = data.decode("utf-16", "replace")
+    else:
+        text = patchset.decode_diff(data.removeprefix(codecs.BOM_UTF8))
+    # git writes its own header lines with LF, so CRLF on every line means the whole file
+    # was converted, not that the patched files use CRLF.
+    if text.count("\n") == text.count("\r\n"):
+        text = text.replace("\r\n", "\n")
+    return text
+
+
+def _discard_upload(hass: HomeAssistant, file_id: str) -> None:
+    try:
+        with process_uploaded_file(hass, file_id):
+            pass
+    except ValueError, OSError:
+        pass  # Already read or never existed; otherwise file_upload clears it on stop.
 
 
 def _settings(user_input: dict[str, Any], source_url: str | None) -> dict[str, object | None]:
@@ -327,4 +406,4 @@ async def _async_fetch(hass: HomeAssistant, url: str) -> str:
         )
     except (aiohttp.ClientError, TimeoutError, patchset.PatchSetError) as err:
         raise _FormError("cannot_fetch", CONF_SOURCE_URL, str(err) or type(err).__name__) from err
-    return data.decode("utf-8", "surrogateescape")
+    return patchset.decode_diff(data)

@@ -99,18 +99,20 @@
       "step": {
         "user": {
           "title": "Add patch set",
-          "description": "Give a link to the change or paste the diff. For a GitHub pull request, commit or compare page, the diff is fetched for you. Files outside the chosen integration, such as tests and docs, are left out.\n\nThe set is saved in the `{folder}` folder of your configuration directory.",
+          "description": "Give a link to the change, paste the diff or choose a diff file. For a GitHub pull request, commit or compare page, the diff is fetched for you. Files outside the chosen integration, such as tests and docs, are left out.\n\nThe set is saved in the `{folder}` folder of your configuration directory.",
           "data": {
             "name": "Name",
             "target": "Integration",
             "source_url": "Link",
-            "diff": "Diff"
+            "diff": "Diff",
+            "diff_file": "Diff file"
           },
           "data_description": {
             "name": "Letters, digits, `_`, `.` and `-`. Also the name of the set's folder.",
             "target": "The custom integration to patch.",
             "source_url": "A GitHub pull request, commit or compare page, or any URL that serves a unified diff. It's saved so you can fetch it again later.",
-            "diff": "A unified diff, as written by `git diff`. Leave empty when you give a link."
+            "diff": "A unified diff, as written by `git diff`. Leave empty when you give a link or a file.",
+            "diff_file": "A `.diff`, `.patch` or `.txt` file, such as one saved from `git diff` or `git format-patch`."
           }
         },
         "details": {
@@ -134,6 +136,7 @@
             "source_url": "Link",
             "refetch": "Fetch the link again",
             "diff": "Replace the diff",
+            "diff_file": "Replace with a file",
             "versions": "Versions",
             "description": "Description",
             "auto_restart": "Restart automatically"
@@ -142,6 +145,7 @@
             "source_url": "Where the diff came from.",
             "refetch": "Download the diff from the link again and use it in place of the current one.",
             "diff": "Paste a new diff to use instead of the current one. Leave empty to keep it. A pasted diff clears the link, since it no longer matches it.",
+            "diff_file": "A `.diff`, `.patch` or `.txt` file to use instead of the current diff. Like a pasted diff, it clears the link.",
             "versions": "Target versions the diff is written for, as a PEP 440 specifier such as `==1.2.0` or `>=1.2,<1.3`. Other versions are skipped instead of patched.",
             "description": "Optional note shown on the patch set's sensor.",
             "auto_restart": "Restart Home Assistant after applying, so the patched code loads. Without this, a repair asks you to restart."
@@ -151,15 +155,16 @@
       "error": {
         "invalid_name": "Use only letters, digits, `_`, `.` and `-`, starting with a letter, digit or `_`.",
         "name_exists": "A patch set with this name already exists.",
-        "no_source": "Give a link or paste a diff.",
-        "one_source": "Give a link or paste a diff, not both.",
+        "no_source": "Give a link, paste a diff or choose a file.",
+        "one_source": "Use only one of the link, the pasted diff and the file.",
         "no_url": "There's no link to fetch from.",
         "cannot_fetch": "Couldn't download the diff: {detail}",
         "invalid_diff": "The diff can't be used: {detail}",
         "no_target_changes": "The diff doesn't change anything under `{detail}`.",
         "invalid_versions": "Not a valid version specifier.",
         "save_failed": "Couldn't save the patch set: {detail}",
-        "does_not_apply": "The diff doesn't apply to the installed version, so nothing was changed: {detail}"
+        "does_not_apply": "The diff doesn't apply to the installed version, so nothing was changed: {detail}",
+        "cannot_read_file": "Couldn't read the file: {detail}"
       },
       "abort": {
         "not_loaded": "Patch Manager isn't loaded.",

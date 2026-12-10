@@ -22,7 +22,7 @@ Requires Home Assistant 2026.11 or newer, which has the Marketplace built in.
 ## Adding a patch set
 
 On the Patch Manager integration page, choose **Add patch set**. Pick the integration to patch,
-then either give a link or paste a diff.
+then give one of a link, a pasted diff or a diff file (`.diff`, `.patch` or `.txt`).
 
 - **A link** can be a GitHub pull request, commit or compare page, or any URL that serves a
   unified diff. For GitHub pages the `.diff` URL is fetched for you. The link is saved with the
@@ -36,8 +36,8 @@ then either give a link or paste a diff.
 The set is applied when you save it. Replacing a set's diff reverts the old one first, then
 applies the new one. A new diff is dry-run against the installed version first, and refused with
 nothing changed if it doesn't apply. Editing only the settings of a set you reverted leaves it
-reverted. Pasting a diff into an existing set clears its link, so a later refetch can't
-overwrite it. Deleting the set reverts it and removes its folder; if it can't be reverted
+reverted. Pasting or uploading a diff into an existing set clears its link, so a later refetch
+can't overwrite it. Deleting the set reverts it and removes its folder; if it can't be reverted
 (for example because a newer set changes the same files), the folder stays and a warning is
 logged.
 

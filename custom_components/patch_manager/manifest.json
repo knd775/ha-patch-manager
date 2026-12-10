@@ -3,7 +3,7 @@
   "name": "Patch Manager",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["file_upload"],
   "documentation": "https://github.com/knd775/ha-patch-manager",
   "integration_type": "service",
   "iot_class": "calculated",
