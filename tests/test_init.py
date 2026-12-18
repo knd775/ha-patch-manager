@@ -747,3 +747,26 @@ async def test_diagnostics_exclude_diff_contents(hass: HomeAssistant, config_dir
     text = json.dumps(diagnostics)
     assert "stale session" not in text
     assert "class Unauthorized" not in text
+
+
+async def test_disabling_clears_preflight_and_stops_watching(
+    hass: HomeAssistant, config_dir: Path, aioclient_mock: AiohttpClientMocker
+) -> None:
+    install_acme(config_dir)
+    folder = write_patch_set(config_dir, yaml_text=YAML_WITH_ENTITY)
+    aioclient_mock.get(TARBALL_URL, content=release_tarball("v1.0.0", "1.2.0"))
+    set_update_entity(hass, "v1.1.0", "v1.2.0")
+    await setup_entry(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert "acme_will_break" in issue_ids(hass)
+
+    (folder / "patch.yaml").write_text(YAML_WITH_ENTITY + "\nenabled: false\n")
+    await hass.services.async_call(DOMAIN, "reload", blocking=True)
+    set_update_entity(hass, "v1.1.0", "v1.2.1")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    state = state_of(hass, SENSOR)
+    assert state.state == "disabled"
+    assert state.attributes["update_entity"] is None
+    assert state.attributes["preflight"] is None
+    assert "acme_will_break" not in issue_ids(hass)
+    assert aioclient_mock.call_count == 1

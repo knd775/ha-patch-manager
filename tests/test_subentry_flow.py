@@ -380,3 +380,18 @@ async def test_empty_versions_are_refused(hass: HomeAssistant, config_dir: Path)
     result = await reconfigure(hass, entry, versions=" ")
 
     assert result["errors"] == {"versions": "invalid_versions"}
+
+
+async def test_disable_and_reenable_patch(hass: HomeAssistant, config_dir: Path) -> None:
+    install_acme(config_dir)
+    entry = await setup_entry(hass)
+    await add_set(hass, entry, diff=FIX_DIFF.read_text())
+    patched = client_text(config_dir)
+
+    await reconfigure(hass, entry, enabled=False)
+    assert state_of(hass, SENSOR).state == "disabled"
+    assert client_text(config_dir) == ORIGINAL
+
+    await reconfigure(hass, entry, enabled=True)
+    assert state_of(hass, SENSOR).state == "applied"
+    assert client_text(config_dir) == patched

@@ -15,6 +15,7 @@
       "patch_set": {
         "state": {
           "applied": "Applied",
+          "disabled": "Disabled",
           "pending": "Pending",
           "failed": "Failed",
           "version_mismatch": "Version mismatch",
@@ -219,6 +220,10 @@
           "name": "Restart automatically",
           "description": "Restart Home Assistant after the set is applied."
         },
+        "enabled": {
+          "name": "Enabled",
+          "description": "Turn off to restore a matching backup and keep the patch set for later. Turn on to apply it again if compatible."
+        },
         "refetch": {
           "name": "Refetch",
           "description": "Fetch the diff again from the set's link."
@@ -281,6 +286,7 @@
           "description": "Change the settings for this patch set, or replace its diff for {target}. A replaced diff is applied after the old one is reverted. The link is only fetched when you ask, or when you change it.",
           "data": {
             "source_url": "Link",
+            "enabled": "Enabled",
             "refetch": "Fetch the link again",
             "diff": "Replace the diff",
             "diff_file": "Replace with a file",
@@ -290,6 +296,7 @@
           },
           "data_description": {
             "source_url": "Where the diff came from.",
+            "enabled": "Turn off to restore a matching backup and skip checks and application across updates. The diff stays saved. Turn on to apply it again if compatible.",
             "refetch": "Download the diff from the link again and use it in place of the current one.",
             "diff": "Paste a new diff to use instead of the current one. Leave empty to keep it. A pasted diff clears the link, since it no longer matches it.",
             "diff_file": "A `.diff`, `.patch` or `.txt` file to use instead of the current diff. Like a pasted diff, it clears the link.",

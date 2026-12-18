@@ -7,7 +7,7 @@ check and validation apply to it as they do to any other caller.
 from dataclasses import dataclass
 from pathlib import Path
 
-from homeassistant.const import CONF_DESCRIPTION, CONF_TARGET
+from homeassistant.const import CONF_DESCRIPTION, CONF_ENABLED, CONF_TARGET
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv, llm
@@ -141,6 +141,9 @@ def _tools() -> list[llm.Tool]:
                 _NAME: str,
                 _DIFF: str,
                 _SOURCE_URL: str,
+                probatio.Optional(
+                    CONF_ENABLED, description="Disable to revert and keep the set, enable to apply."
+                ): bool,
                 probatio.Optional(
                     CONF_REFETCH, description="Fetch the diff again from the set's source_url."
                 ): bool,

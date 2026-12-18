@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import NoReturn
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
-from homeassistant.const import CONF_DESCRIPTION, CONF_NAME, CONF_TARGET
+from homeassistant.const import CONF_DESCRIPTION, CONF_ENABLED, CONF_NAME, CONF_TARGET
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -63,6 +63,7 @@ _CREATE_SCHEMA = probatio.Schema(
 _UPDATE_SCHEMA = probatio.Schema(
     {
         probatio.Required(ATTR_NAME): _NAME,
+        probatio.Optional(CONF_ENABLED): cv.boolean,
         probatio.Optional(CONF_REFETCH): cv.boolean,
         **_SETTINGS,
     }
@@ -241,6 +242,8 @@ async def _update(call: ServiceCall) -> ServiceResponse:
         updates[CONF_VERSIONS] = call.data[CONF_VERSIONS].strip()
     if CONF_DESCRIPTION in call.data:
         updates[CONF_DESCRIPTION] = call.data[CONF_DESCRIPTION].strip() or None
+    if CONF_ENABLED in call.data:
+        updates[CONF_ENABLED] = call.data[CONF_ENABLED]
     if CONF_AUTO_RESTART in call.data:
         updates[CONF_AUTO_RESTART] = call.data[CONF_AUTO_RESTART]
     await editing.async_save(manager, name, updates, prepared.text if prepared else None)

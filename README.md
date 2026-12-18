@@ -44,6 +44,21 @@ logged.
 Sets added this way are written to `/config/patches/` like the ones below, so you can still edit
 them by hand.
 
+## Disable a patch set
+
+To keep a patch for later, edit the set and turn off **Enabled**, or call
+`patch_manager.update` with the set's `name` and `enabled: false`. Patch Manager restores
+the original files if it has a matching backup. If prompted, restart Home Assistant to
+unload the patched code.
+
+The diff and settings stay on disk. Disabled sets skip checks, Marketplace previews and
+even explicit apply requests across restarts and upgrades. Turn **Enabled** back on to
+apply the patch again, subject to the version and compatibility checks.
+
+For a hand-written set, call `patch_manager.revert` first if you need to undo an applied
+patch. Then set `enabled: false` in `patch.yaml` and call `patch_manager.reload`. Reload
+alone leaves installed files untouched. To resume, set `enabled: true`, reload and apply.
+
 ## Patch sets on disk
 
 Each folder under `/config/patches/` with a `patch.yaml` is one patch set:
@@ -58,6 +73,7 @@ Each folder under `/config/patches/` with a `patch.yaml` is one patch set:
 target: my_integration       # integration domain under custom_components/
 versions: ">=1.4,<1.6"       # PEP 440 specifier, checked against the target's manifest.json
 description: Retry the login once on a 401
+enabled: true                # optional, defaults to true
 auto_restart: false          # restart Home Assistant after a successful apply
 # Optional overrides when discovery doesn't work:
 # update_entity: update.my_integration_update
@@ -93,7 +109,7 @@ changes and binary diffs rather than half-applying them. A diff may edit the tar
 
 ## When it runs
 
-- **Startup.** Every set is checked and pending ones are applied.
+- **Startup.** Every enabled set is checked and pending ones are applied.
 - **After a Marketplace update.** When the target's `update.*` entity reports a new `installed_version`,
   Patch Manager waits until `manifest.json` on disk shows that version (up to 5 minutes), then
   applies.
@@ -122,7 +138,7 @@ written:
 
 ## Status
 
-One sensor per set, `sensor.patch_<name>`, with state `applied`, `pending`, `failed`,
+One sensor per set, `sensor.patch_<name>`, with state `disabled`, `applied`, `pending`, `failed`,
 `version_mismatch` or `will_break`. Attributes include the target version, the diffs, the
 failing diff/file/hunk, the last run and action, whether a restart is pending, and the latest
 pre-flight result.
@@ -140,7 +156,7 @@ restart loop. Every apply and revert adds a logbook entry.
 | `patch_manager.reload` | Re-reads `/config/patches` and checks every set. It doesn't apply anything. |
 | `patch_manager.get` | Returns one set's status, settings and diff text. |
 | `patch_manager.create` | Adds a set the way the add form does, from `diff` text or a `source_url`, and applies it. |
-| `patch_manager.update` | Changes a set's diff, link, `versions`, `description` or `auto_restart`. Fields you leave out keep their values. |
+| `patch_manager.update` | Changes a set's `enabled` flag, diff, link, `versions`, `description` or `auto_restart`. Fields you leave out keep their values. |
 | `patch_manager.remove` | Reverts a set and deletes it. |
 
 `check`, `apply` and `revert` take an optional `name` (one or more set folder names); without

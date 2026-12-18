@@ -11,7 +11,7 @@ from homeassistant.config_entries import (
     ConfigSubentryFlow,
     SubentryFlowResult,
 )
-from homeassistant.const import CONF_DESCRIPTION, CONF_NAME, CONF_TARGET
+from homeassistant.const import CONF_DESCRIPTION, CONF_ENABLED, CONF_NAME, CONF_TARGET
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -224,7 +224,10 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 await editing.async_save(
                     manager,
                     name,
-                    _settings(user_input, source_url),
+                    {
+                        **_settings(user_input, source_url),
+                        CONF_ENABLED: user_input.get(CONF_ENABLED, current.enabled),
+                    },
                     prepared.text if prepared else None,
                 )
             except EditError as err:
@@ -236,6 +239,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
                 await self._async_discard_upload(user_input)
 
         suggested = _without_file(user_input) or {
+            CONF_ENABLED: current.enabled,
             CONF_SOURCE_URL: current.source_url or "",
             CONF_VERSIONS: str(current.versions),
             CONF_DESCRIPTION: current.description,
@@ -244,6 +248,7 @@ class PatchSetSubentryFlow(ConfigSubentryFlow):
         schema = probatio.Schema(
             {
                 probatio.Optional(CONF_SOURCE_URL): _URL,
+                probatio.Optional(CONF_ENABLED, default=current.enabled): BooleanSelector(),
                 probatio.Optional(CONF_REFETCH, default=False): BooleanSelector(),
                 probatio.Optional(CONF_DIFF): _MULTILINE,
                 probatio.Optional(CONF_DIFF_FILE): _DIFF_FILE,

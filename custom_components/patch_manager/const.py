@@ -10,12 +10,14 @@ STORAGE_KEY: Final = f"{DOMAIN}.state"
 STORAGE_VERSION: Final = 1
 
 STATE_APPLIED: Final = "applied"
+STATE_DISABLED: Final = "disabled"
 STATE_PENDING: Final = "pending"
 STATE_FAILED: Final = "failed"
 STATE_VERSION_MISMATCH: Final = "version_mismatch"
 STATE_WILL_BREAK: Final = "will_break"
 STATES: Final = [
     STATE_APPLIED,
+    STATE_DISABLED,
     STATE_PENDING,
     STATE_FAILED,
     STATE_VERSION_MISMATCH,

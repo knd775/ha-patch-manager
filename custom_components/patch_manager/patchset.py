@@ -57,6 +57,7 @@ CONFIG_SCHEMA = probatio.Schema(
         probatio.Required("target"): probatio.All(str, probatio.Match(_DOMAIN)),
         probatio.Required("versions"): _specifier,
         probatio.Optional("description", default=""): str,
+        probatio.Optional("enabled", default=True): bool,
         probatio.Optional("auto_restart", default=False): bool,
         # Overrides for when the Marketplace update entity or GitHub repository can't be
         # discovered automatically.
@@ -99,6 +100,7 @@ class PatchSetConfig:
     update_entity: str | None = None
     repository: str | None = None
     source_url: str | None = None
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ def load_patch_set(folder: Path) -> PatchSet:
         target=conf["target"],
         versions=conf["versions"],
         description=conf["description"],
+        enabled=conf["enabled"],
         auto_restart=conf["auto_restart"],
         update_entity=conf.get("update_entity"),
         repository=conf.get("repository"),

@@ -73,6 +73,9 @@ update:
       selector:
         text:
           type: url
+    enabled:
+      selector:
+        boolean:
     refetch:
       default: false
       selector:

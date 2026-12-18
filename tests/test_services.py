@@ -252,3 +252,30 @@ async def test_remove_a_set_whose_folder_was_deleted(
     await hass.async_block_till_done()
 
     assert not entry.subentries
+
+
+async def test_disabled_set_survives_update_and_restart(
+    hass: HomeAssistant, config_dir: Path, entry: MockConfigEntry
+) -> None:
+    await call(hass, "create", name="fix", target="acme", diff=FIX)
+    before = await call(hass, "get", name="fix")
+    await call(hass, "update", name="fix", enabled=False)
+    assert settings(config_dir)["enabled"] is False
+    assert client_text(config_dir) == ORIGINAL
+
+    install_acme(config_dir, version="1.2.0")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert state_of(hass, "sensor.patch_fix").state == "disabled"
+    await call(hass, "update", name="fix", versions=">=1.1")
+    for service in ("check", "apply"):
+        result = await call(hass, service, name="fix")
+        assert dig(result, "sets", "fix", "state") == "disabled"
+    assert client_text(config_dir) == ORIGINAL
+    saved = await call(hass, "get", name="fix")
+    assert dig(saved, "diff_text") == dig(before, "diff_text")
+    assert dig(saved, "enabled") is False
+
+    result = await call(hass, "update", name="fix", enabled=True)
+    assert dig(result, "sets", "fix", "state") == "applied"
+    assert "class Unauthorized" in client_text(config_dir)

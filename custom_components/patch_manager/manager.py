@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
-from homeassistant.const import CONF_NAME, EVENT_LOGBOOK_ENTRY
+from homeassistant.const import CONF_ENABLED, CONF_NAME, EVENT_LOGBOOK_ENTRY
 from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
@@ -53,6 +53,7 @@ from .const import (
     SIGNAL_SETS_CHANGED,
     SIGNAL_STATUS_UPDATED,
     STATE_APPLIED,
+    STATE_DISABLED,
     STATE_FAILED,
     STATE_PENDING,
     STATE_VERSION_MISMATCH,
@@ -339,7 +340,11 @@ class PatchManager:
             except (PatchSetError, DiffError, OSError) as err:
                 raise HomeAssistantError(f"{name}: {err}") from err
 
-            if diff_text is not None and name in self.sets:
+            previous = self.sets[name].config if name in self.sets else None
+            enabled = config.get(CONF_ENABLED, True) is True
+            disabling = previous is not None and previous.enabled and not enabled
+            enabling = previous is not None and not previous.enabled and enabled
+            if (diff_text is not None or disabling) and name in self.sets:
                 await self.async_revert([name], skip_unrevertible=True)
             try:
                 await self.hass.async_add_executor_job(
@@ -350,8 +355,10 @@ class PatchManager:
                 await self.async_apply([name])
                 raise HomeAssistantError(f"{name}: {err}") from err
             await self.async_reload()
-            if diff_text is not None:
-                # A new diff is an explicit request to apply, so it lifts a revert hold.
+            if not enabled:
+                return
+            if diff_text is not None or enabling:
+                # A new diff or re-enabling the set lifts a revert hold.
                 await self.async_apply([name])
             else:
                 await self._async_run([name], write=True)
@@ -438,7 +445,9 @@ class PatchManager:
             selected = [n for n in self._select(names) if n in self.sets]
             if lift_hold:
                 for name in selected:
-                    self._dirty |= self._stored.reverted.pop(name, None) is not None
+                    config = self.sets[name].config
+                    if config and config.enabled:
+                        self._dirty |= self._stored.reverted.pop(name, None) is not None
             wrote = await self._async_process_all(selected, write=write)
             await self._async_finish(selected, wrote)
             return {name: self.describe(name) for name in selected}
@@ -487,8 +496,11 @@ class PatchManager:
         for name in removed:
             self.status.pop(name, None)
             self._sync_issues(name)
-        for name in new:
-            self.status.setdefault(name, SetStatus())
+        for name, ps in new.items():
+            if ps.config and not ps.config.enabled:
+                self.status[name] = SetStatus(state=STATE_DISABLED)
+            else:
+                self.status.setdefault(name, SetStatus())
         async_dispatcher_send(self.hass, SIGNAL_SETS_CHANGED)
 
     async def _async_process_all(self, names: list[str], *, write: bool) -> list[str]:
@@ -497,6 +509,9 @@ class PatchManager:
 
     async def _async_process(self, name: str, *, write: bool) -> bool:
         status = self.status[name]
+        config = self.sets[name].config
+        if config and not config.enabled:
+            return False
         status.last_run = dt_util.utcnow()
         status.last_action = "apply" if write else "check"
         status.failure = None
@@ -609,7 +624,7 @@ class PatchManager:
         self._detach_update_entities()
         self._watched = {}
         for name, ps in self.sets.items():
-            if ps.config is None:
+            if ps.config is None or not ps.config.enabled:
                 continue
             entity_id = ps.config.update_entity or self._discover_update_entity(ps.config.target)
             self.status[name].update_entity = entity_id
@@ -718,7 +733,7 @@ class PatchManager:
         by_repository: dict[str | None, list[str]] = {}
         for name in names:
             ps = self.sets.get(name)
-            if ps is None or ps.config is None or ps.error:
+            if ps is None or ps.config is None or not ps.config.enabled or ps.error:
                 continue
             previous = self.status[name].preflight
             if (
@@ -790,6 +805,7 @@ class PatchManager:
             "target": config.target if config else None,
             "versions": str(config.versions) if config else None,
             "description": config.description if config else None,
+            "enabled": config.enabled if config else None,
             "auto_restart": config.auto_restart if config else None,
             "diffs": [diff.name for diff in ps.diffs],
             "target_version": status.target_version,
